@@ -22,11 +22,14 @@ fn run(home: &Path, config: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 fn fixture(home: &Path, id: &str) -> std::path::PathBuf {
+    fixture_with_project(home, id, br#"{"type":"scene","file":"scene.json"}"#)
+}
+fn fixture_with_project(home: &Path, id: &str, project_json: &[u8]) -> std::path::PathBuf {
     let path = home
         .join(".local/share/Steam/steamapps/workshop/content/431960")
         .join(id);
     fs::create_dir_all(&path).unwrap();
-    fs::write(path.join("project.json"), b"{}").unwrap();
+    fs::write(path.join("project.json"), project_json).unwrap();
     path
 }
 #[test]
@@ -52,6 +55,9 @@ fn launcher_requires_review_rechecks_fallback_and_passes_verified_paths() {
     let args: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
     assert!(args.contains(&one.to_str().unwrap().to_string()));
     assert!(args.contains(&"240".into()));
+    assert!(args.windows(2).any(|pair| {
+        pair[0] == "--fullscreen-pause-ignore-appid" && pair[1] == wpe_gallery::APP_ID
+    }));
     let pending = config.join("linux-wallpaperengine/assignments.json");
     fs::create_dir_all(pending.parent().unwrap()).unwrap();
     fs::write(
@@ -68,6 +74,29 @@ fn launcher_requires_review_rechecks_fallback_and_passes_verified_paths() {
     assert!(result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("falling back to last safe"));
     assert!(!String::from_utf8_lossy(&result.stdout).contains(two.to_str().unwrap()));
+
+    // A whitelisted preset (missing `type`/`file`) is rejected and falls back to last-safe.
+    let preset = fixture_with_project(
+        &home,
+        "1003",
+        br#"{"title":"Preset","dependency":"999","preset":{"a":1}}"#,
+    );
+    let preset_hash = wpe_gallery::safety::content_hash(&preset).unwrap();
+    let mut reviews: Value = serde_json::from_slice(&fs::read(&whitelist).unwrap()).unwrap();
+    reviews["1003"] = json!({"verdict":"safe","reviewed":"2026-11-16","reviewer":"synthetic test","notes":"","content_hash":preset_hash});
+    fs::write(&whitelist, serde_json::to_vec(&reviews).unwrap()).unwrap();
+    fs::write(
+        &pending,
+        br#"{"version":1,"outputs":{"TEST-1":{"wallpaper_id":"1003"}}}"#,
+    )
+    .unwrap();
+    let result = run(&home, &config, &["--renderer-args"]);
+    assert!(result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("presets are not supported"), "{stderr}");
+    assert!(stderr.contains("falling back to last safe"), "{stderr}");
+    assert!(!String::from_utf8_lossy(&result.stdout).contains(preset.to_str().unwrap()));
+
     fs::write(one.join("new-file"), b"update").unwrap();
     assert!(!run(&home, &config, &["--renderer-args"]).status.success());
     let mut reviews: Value = serde_json::from_slice(&fs::read(&whitelist).unwrap()).unwrap();

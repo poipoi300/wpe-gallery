@@ -115,10 +115,11 @@ overwritten. Run one app instance when editing assignments.
 The launcher finds each enabled output's entry and its current connector, skips entries whose display is not connected, verifies every selected item and passes its absolute verified directory, avoiding a different Steam library being resolved by the renderer. It sorts connector names and constructs one argument array:
 
 ```text
-linux-wallpaperengine --silent --fps WPE_FPS   --fullscreen-pause-only-active --scaling fill   --screen-root DP-1 --bg /verified/SteamLibrary/steamapps/workshop/content/431960/1234567890 --scaling fill   --screen-root HDMI-A-1 --bg /verified/SteamLibrary/steamapps/workshop/content/431960/2345678901 --scaling fill
+linux-wallpaperengine --silent --fps WPE_FPS --fullscreen-pause-only-active --fullscreen-pause-ignore-appid io.github.poipoi300.wpe-gallery --scaling fill --screen-root DP-1 --bg /verified/SteamLibrary/steamapps/workshop/content/431960/1234567890 --scaling fill --screen-root HDMI-A-1 --bg /verified/SteamLibrary/steamapps/workshop/content/431960/2345678901 --scaling fill
 ```
 
-It preserves WPE_FPS (30 by default) and the existing fullscreen pause rule.
+It preserves WPE_FPS (30 by default) and the existing fullscreen pause rule, while ignoring a fullscreen gallery window so applying wallpapers from fullscreen does not stall swaps.
+Non-runnable Workshop items (such as Wallpaper Engine presets without a `type` or `file` in `project.json`) are hidden from the default `Safe only` grid and refused by both Apply and the launcher.
 Before assignments.json exists, WPE_BG and WPE_OUTPUT (a display identity or connector name) from wallpaper.env retain
 their single-display behavior, subject to the same whitelist checks; unset WPE_OUTPUT uses the first active Wayland output (niri fallback). Remove assignments.json to return to that mode.
 Disconnected-output assignments are retained; edit the file to remove stale names
@@ -139,7 +140,14 @@ one has presented frames. niri and wlroots stack the newer layer surface on top,
 so every output goes straight from the old wallpaper to the new one, with no bare
 background in between. Readiness is the renderer's own `--screenshot` file in a
 private temporary directory; after 15 s without it (for example, paused behind a
-fullscreen window) the old renderer is replaced anyway. A replacement that exits
+fullscreen window) the old renderer is replaced anyway. `last-safe-assignments.json`
+is updated only once the new renderer is promoted, so a crashing replacement never
+poisons the fallback. The supervisor publishes reload state in
+`$XDG_RUNTIME_DIR/wpe-gallery/supervisor.json` (correlated with a per-Apply
+request ID in `request.json`) so Apply stays in `Applying…` until the target
+display actually presents the requested wallpaper, or restores the previous
+`assignments.json` state and reports the error if the reload fails, omits the
+output, or falls back. A replacement that exits
 before presenting leaves the current renderer running and is logged; a reload in
 which no assignment verifies stops the renderer, as a restart would. Units without
 `ExecReload` are restarted. The reload needs wpe-gallery 0.2.5 or newer; with

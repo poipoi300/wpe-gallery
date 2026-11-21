@@ -37,7 +37,7 @@ reviews = {}
 for n in range(96):
     id = str(1000+n); item = root / id; item.mkdir(parents=True)
     Image.new("RGB", (32, 32), (34, 85, 136)).save(item / "preview.png")
-    (item / "project.json").write_text(json.dumps({"title": f"Wallpaper {n:03}", "preview": "preview.png", "type": "scene"}))
+    (item / "project.json").write_text(json.dumps({"title": f"Wallpaper {n:03}", "preview": "preview.png", "type": "scene", "file": "scene.json"}))
     if n == 0:
         # Sparse file ensures verification outlives the initial configure/frame.
         with (item / "delayed-hash.bin").open("wb") as f:

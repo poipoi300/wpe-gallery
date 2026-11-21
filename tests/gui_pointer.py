@@ -31,7 +31,7 @@ for id, title, verdict in [("1001", "A safe fixture", "safe"),
         ("1003", "C blocked fixture", "blocked"), ("1004", "D unreviewed fixture", None),
         ("1005", "E changed fixture", "safe")]:
     p = root / id; p.mkdir(parents=True)
-    (p / "project.json").write_text(json.dumps({"title": title, "type": "scene", "preview": "preview.png", "description": "Synthetic regression fixture", "tags": ["Test"]}))
+    (p / "project.json").write_text(json.dumps({"title": title, "type": "scene", "file": "scene.json", "preview": "preview.png", "description": "Synthetic regression fixture", "tags": ["Test"]}))
     (p / "preview.png").write_bytes(png)
     if verdict:
         digest = subprocess.check_output([str(binary), "--content-hash", str(p)], text=True).strip()

@@ -13,6 +13,8 @@ pub struct Wallpaper {
     pub directory: PathBuf,
     pub title: String,
     pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsupported: Option<String>,
     pub tags: Vec<String>,
     pub description: String,
     pub properties: serde_json::Value,
@@ -108,17 +110,15 @@ pub fn scan() -> (Vec<Wallpaper>, Vec<String>) {
     (items, warnings)
 }
 const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024;
-fn read(path: &Path) -> Result<Wallpaper> {
-    let id = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-    anyhow::ensure!(
-        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
-        "invalid workshop ID"
-    );
-    let file = fs::File::open(path.join("project.json"))?;
+fn read_project_json(path: &Path) -> Result<serde_json::Value> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path.join("project.json"))?;
     anyhow::ensure!(
         file.metadata()?.is_file(),
         "project.json must be a regular file"
@@ -132,7 +132,70 @@ fn read(path: &Path) -> Result<Wallpaper> {
         bytes.len() as u64 <= MAX_PROJECT_BYTES,
         "project.json exceeds 4 MiB"
     );
-    let v: serde_json::Value = serde_json::from_slice(&bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+/// Explains why `linux-wallpaperengine` cannot run a `project.json` object, or
+/// returns `None` when it has a supported wallpaper type and entry file.
+pub fn unsupported_reason(v: &serde_json::Value) -> Option<String> {
+    // Match linux-wallpaperengine's ProjectParser: lowercase verbatim, no trimming.
+    let kind = v["type"].as_str().filter(|s| !s.is_empty());
+    let Some(kind) = kind else {
+        return Some(
+            if v.get("preset").is_some() || v.get("dependency").is_some() {
+                "Wallpaper Engine presets are not supported by linux-wallpaperengine.".into()
+            } else {
+                "Missing wallpaper type in project.json.".into()
+            },
+        );
+    };
+    if !matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "scene" | "video" | "web"
+    ) {
+        return Some(format!(
+            "Wallpaper type \"{kind}\" is not supported by linux-wallpaperengine."
+        ));
+    }
+    if !v["file"]
+        .as_str()
+        .is_some_and(|file| !file.trim().is_empty())
+    {
+        return Some("Missing main wallpaper file in project.json.".into());
+    }
+    None
+}
+/// Rejects items whose `project.json` cannot be run by `linux-wallpaperengine`
+/// (such as Wallpaper Engine presets without a `type` or `file`).
+pub fn check_runnable(path: &Path) -> Result<()> {
+    let v = read_project_json(path)?;
+    if let Some(reason) = unsupported_reason(&v) {
+        anyhow::bail!("{reason}");
+    }
+    Ok(())
+}
+fn read(path: &Path) -> Result<Wallpaper> {
+    let id = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    anyhow::ensure!(
+        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
+        "invalid workshop ID"
+    );
+    let v = read_project_json(path)?;
+    let unsupported = unsupported_reason(&v);
+    let kind = v["type"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(
+            if v.get("preset").is_some() || v.get("dependency").is_some() {
+                "preset"
+            } else {
+                "unknown"
+            },
+        )
+        .into();
     // Previews are only read from regular files inside the item directory,
     // whether named by project.json or found by the conventional names.
     let root = path.canonicalize()?;
@@ -149,7 +212,8 @@ fn read(path: &Path) -> Result<Wallpaper> {
         title: v["title"].as_str().unwrap_or(&id).into(),
         directory: path.to_path_buf(),
         id,
-        kind: v["type"].as_str().unwrap_or("unknown").into(),
+        kind,
+        unsupported,
         tags: v["tags"]
             .as_array()
             .map(|a| {
@@ -163,14 +227,14 @@ fn read(path: &Path) -> Result<Wallpaper> {
         preview,
     })
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Assignment {
     pub wallpaper_id: String,
     #[serde(default)]
     pub properties: BTreeMap<String, serde_json::Value>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub version: u32,
@@ -198,6 +262,13 @@ impl Config {
             .as_ref()
             .and_then(|i| self.displays.get(i))
             .or_else(|| self.outputs.get(&output.name))
+    }
+    /// The exact key `insert` uses for `output`, without falling back from a display to its connector.
+    pub fn get_exact(&self, output: &Output) -> Option<&Assignment> {
+        match &output.identity {
+            Some(identity) => self.displays.get(identity),
+            None => self.outputs.get(&output.name),
+        }
     }
     /// Stores the output's entry under its identity when it has one, else its connector.
     pub fn insert(&mut self, output: &Output, assignment: Assignment) {
@@ -229,16 +300,78 @@ pub fn load_config(path: &Path) -> Result<Config> {
     );
     Ok(c)
 }
-/// Assigns wallpaper `id` to `output`, keeping its properties when the wallpaper is unchanged. A
-/// display with an identity drops its connector entry so the two never disagree.
-pub fn save_assignment(path: &Path, output: &Output, id: &str) -> Result<()> {
+/// Advisory lock serializing updates and rollbacks on an assignments file.
+pub struct ConfigLock(#[allow(dead_code)] fs::File);
+
+pub fn lock_config(path: &Path) -> Result<ConfigLock> {
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(ConfigLock(lock))
+}
+fn write_config_bytes(path: &Path, config: &Config) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    let mut bytes = serde_json::to_vec_pretty(config)?;
+    bytes.push(b'\n');
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(bytes)
+}
+/// Atomically writes `config` to `path` via a synced temporary file in the same directory.
+pub fn write_config(path: &Path, config: &Config) -> Result<()> {
+    write_config_bytes(path, config)?;
+    Ok(())
+}
+/// Exact prior state for a single assignment write, guarding rollback against concurrent edits.
+#[derive(Clone, Debug)]
+pub struct AssignmentUndo {
+    existed: bool,
+    display_key: Option<String>,
+    prev_display: Option<Assignment>,
+    connector_key: String,
+    prev_connector: Option<Assignment>,
+    written_bytes: Vec<u8>,
+}
+/// Assigns wallpaper `id` to `output` while holding `ConfigLock`, returning the undo record.
+pub fn save_assignment_locked(
+    _lock: &ConfigLock,
+    path: &Path,
+    output: &Output,
+    id: &str,
+) -> Result<AssignmentUndo> {
     anyhow::ensure!(
         !output.name.is_empty() && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
         "invalid assignment"
     );
-    let parent = path.parent().unwrap();
-    fs::create_dir_all(parent)?;
-    let mut config = load_config(path)?;
+    let (existed, mut config) = match fs::read(path) {
+        Ok(bytes) => {
+            let c: Config = serde_json::from_slice(&bytes)?;
+            anyhow::ensure!(
+                c.version == 1,
+                "unsupported assignments version {}",
+                c.version
+            );
+            (true, c)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, Config::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let display_key = output.identity.clone();
+    let prev_display = display_key
+        .as_ref()
+        .and_then(|k| config.displays.get(k).cloned());
+    let connector_key = output.name.clone();
+    let prev_connector = config.outputs.get(&connector_key).cloned();
     let old = config.get(output).filter(|a| a.wallpaper_id == id).cloned();
     if output.identity.is_some() {
         config.outputs.remove(&output.name);
@@ -250,12 +383,67 @@ pub fn save_assignment(path: &Path, output: &Output, id: &str) -> Result<()> {
             ..Default::default()
         }),
     );
-    use std::io::Write;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut temp, &config)?;
-    temp.write_all(b"\n")?;
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
+    let written_bytes = write_config_bytes(path, &config)?;
+    Ok(AssignmentUndo {
+        existed,
+        display_key,
+        prev_display,
+        connector_key,
+        prev_connector,
+        written_bytes,
+    })
+}
+/// Assigns wallpaper `id` to `output`, keeping its properties when the wallpaper is unchanged. A
+/// display with an identity drops its connector entry so the two never disagree.
+pub fn save_assignment(path: &Path, output: &Output, id: &str) -> Result<()> {
+    let lock = lock_config(path)?;
+    save_assignment_locked(&lock, path, output, id)?;
+    Ok(())
+}
+/// Reverts the exact write recorded in `undo`, restoring file absence and both affected keys,
+/// only if `path` still contains the bytes written by that request.
+pub fn restore_assignment_locked(
+    _lock: &ConfigLock,
+    path: &Path,
+    undo: &AssignmentUndo,
+) -> Result<()> {
+    let current_bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if current_bytes != undo.written_bytes {
+        return Ok(());
+    }
+    if !undo.existed {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut config: Config = serde_json::from_slice(&current_bytes)?;
+    if let Some(key) = &undo.display_key {
+        match &undo.prev_display {
+            Some(prev) => {
+                config.displays.insert(key.clone(), prev.clone());
+            }
+            None => {
+                config.displays.remove(key);
+            }
+        }
+    }
+    match &undo.prev_connector {
+        Some(prev) => {
+            config
+                .outputs
+                .insert(undo.connector_key.clone(), prev.clone());
+        }
+        None => {
+            config.outputs.remove(&undo.connector_key);
+        }
+    }
+    write_config_bytes(path, &config)?;
     Ok(())
 }
 #[cfg(test)]
@@ -353,5 +541,114 @@ mod tests {
         fs::write(&p, b"{broken").unwrap();
         assert!(save_assignment(&p, &connector("DP-1"), "789").is_err());
         assert_eq!(fs::read(&p).unwrap(), b"{broken");
+    }
+    #[test]
+    fn rejects_presets_unsupported_types_and_missing_files() {
+        let d = tempfile::tempdir().unwrap();
+        let make = |id: &str, json: &str| {
+            let item = d.path().join(id);
+            fs::create_dir(&item).unwrap();
+            fs::write(item.join("project.json"), json).unwrap();
+            item
+        };
+        let scene = make(
+            "100",
+            r#"{"title":"OK","type":"Scene","file":"scene.json"}"#,
+        );
+        assert!(check_runnable(&scene).is_ok());
+        assert!(read(&scene).unwrap().unsupported.is_none());
+
+        let preset = make(
+            "101",
+            r#"{"title":"Preset","dependency":"999","preset":{"a":1}}"#,
+        );
+        let parsed = read(&preset).unwrap();
+        assert_eq!(parsed.kind, "preset");
+        assert!(parsed.unsupported.as_deref().unwrap().contains("preset"));
+        assert!(check_runnable(&preset).is_err());
+
+        let app = make(
+            "102",
+            r#"{"title":"App","type":"application","file":"a.exe"}"#,
+        );
+        assert!(check_runnable(&app).is_err());
+        assert!(
+            read(&app)
+                .unwrap()
+                .unsupported
+                .as_deref()
+                .unwrap()
+                .contains("application")
+        );
+
+        let no_file = make("103", r#"{"title":"NoFile","type":"video"}"#);
+        assert!(check_runnable(&no_file).is_err());
+
+        let padded = make(
+            "104",
+            r#"{"title":"Padded","type":" scene ","file":"scene.json"}"#,
+        );
+        assert!(check_runnable(&padded).is_err());
+        assert!(read(&padded).unwrap().unsupported.is_some());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn project_json_rejects_symlinks_and_fifos_without_blocking() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = d.path().join("outside.json");
+        fs::write(
+            &outside,
+            r#"{"title":"OK","type":"scene","file":"scene.json"}"#,
+        )
+        .unwrap();
+
+        let linked = d.path().join("200");
+        fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(&outside, linked.join("project.json")).unwrap();
+        assert!(read(&linked).is_err());
+        assert!(check_runnable(&linked).is_err());
+
+        let fifo_item = d.path().join("201");
+        fs::create_dir(&fifo_item).unwrap();
+        let fifo_path =
+            std::ffi::CString::new(fifo_item.join("project.json").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
+        assert!(read(&fifo_item).is_err());
+        assert!(check_runnable(&fifo_item).is_err());
+    }
+    #[test]
+    fn restore_assignment_reverts_file_absence_connector_keys_and_guards_newer_writes() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("assignments.json");
+        let display = Output {
+            identity: Some("Make Model Serial".into()),
+            ..connector("DP-6")
+        };
+
+        // Failed first Apply deletes the newly created file, preserving legacy WPE_BG.
+        let lock = lock_config(&p).unwrap();
+        let first_undo = save_assignment_locked(&lock, &p, &display, "111").unwrap();
+        assert!(p.exists());
+        restore_assignment_locked(&lock, &p, &first_undo).unwrap();
+        assert!(!p.exists());
+
+        // Failed Apply to an identified display restores its prior connector entry too.
+        save_assignment_locked(&lock, &p, &connector("DP-6"), "111").unwrap();
+        let migrate_undo = save_assignment_locked(&lock, &p, &display, "222").unwrap();
+        let during = load_config(&p).unwrap();
+        assert!(!during.outputs.contains_key("DP-6"));
+        assert_eq!(during.displays["Make Model Serial"].wallpaper_id, "222");
+        restore_assignment_locked(&lock, &p, &migrate_undo).unwrap();
+        let restored = load_config(&p).unwrap();
+        assert!(restored.displays.is_empty());
+        assert_eq!(restored.outputs["DP-6"].wallpaper_id, "111");
+
+        // A later write (even with the same ID after an edit) is never undone by an old undo.
+        let stale_undo = save_assignment_locked(&lock, &p, &display, "333").unwrap();
+        save_assignment_locked(&lock, &p, &connector("DP-9"), "444").unwrap();
+        restore_assignment_locked(&lock, &p, &stale_undo).unwrap();
+        let after = load_config(&p).unwrap();
+        assert_eq!(after.displays["Make Model Serial"].wallpaper_id, "333");
+        assert_eq!(after.outputs["DP-9"].wallpaper_id, "444");
     }
 }

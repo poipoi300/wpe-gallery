@@ -4,9 +4,384 @@ use crate::{
     safety,
 };
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
 #[cfg(target_os = "linux")]
 mod supervisor;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessId {
+    pub pid: u32,
+    pub start_time: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SupervisorState {
+    Starting,
+    Presenting,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupervisorStatus {
+    pub process: ProcessId,
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub state: SupervisorState,
+    #[serde(default, skip_serializing_if = "Config::is_empty")]
+    pub presented: Config,
+    #[serde(default, skip_serializing_if = "Config::is_empty")]
+    pub fallbacks: Config,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyRequest {
+    pub id: String,
+}
+
+static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn new_request_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = REQUEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{seq}", std::process::id())
+}
+
+#[cfg(target_os = "linux")]
+fn proc_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = stat.rsplit_once(')')?.1.trim_start();
+    let mut fields = after.split_ascii_whitespace();
+    let state = fields.next()?;
+    if matches!(state, "Z" | "X") {
+        return None;
+    }
+    // Field 3 is `state` (already consumed); field 22 is `starttime`.
+    fields.nth(18)?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+pub fn current_process_id() -> ProcessId {
+    let pid = std::process::id();
+    ProcessId {
+        pid,
+        start_time: proc_start_time(pid).unwrap_or(0),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_alive(process: ProcessId) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(process.pid) else {
+        return false;
+    };
+    if pid <= 0 || process.start_time == 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks process existence/permission.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    proc_start_time(process.pid) == Some(process.start_time)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_alive(_process: ProcessId) -> bool {
+    false
+}
+
+#[cfg(unix)]
+mod runtime_store {
+    use anyhow::{Context, Result, ensure};
+    use std::{
+        ffi::{CStr, CString},
+        fs::File,
+        io::{self, Read, Write},
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::{ffi::OsStrExt, fs::MetadataExt},
+        },
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    const MAX_RUNTIME_BYTES: u64 = 64 * 1024;
+    const SUBDIR: &CStr = c"wpe-gallery";
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    pub struct RuntimeDir(OwnedFd);
+
+    fn euid() -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    fn verify_private_dir(fd: &OwnedFd, label: &str) -> Result<()> {
+        // SAFETY: fstat writes to a valid stack stat buffer for an open fd.
+        let stat = unsafe {
+            let mut st = std::mem::zeroed::<libc::stat>();
+            if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
+                return Err(io::Error::last_os_error()).with_context(|| format!("fstat {label}"));
+            }
+            st
+        };
+        ensure!(
+            (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR,
+            "{label} is not a directory"
+        );
+        ensure!(stat.st_uid == euid(), "{label} is not owned by this user");
+        ensure!(
+            (stat.st_mode & 0o077) == 0,
+            "{label} permissions must be private (0700)"
+        );
+        Ok(())
+    }
+
+    impl RuntimeDir {
+        pub fn open(create: bool) -> Result<Option<Self>> {
+            let Some(base) = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+            else {
+                return Ok(None);
+            };
+            Self::open_in(&base, create)
+        }
+
+        pub fn open_in(base: &Path, create: bool) -> Result<Option<Self>> {
+            let trimmed = base.as_os_str().as_bytes();
+            let trimmed = match trimmed.iter().rposition(|&b| b != b'/') {
+                Some(end) => &trimmed[..=end],
+                None => trimmed,
+            };
+            let base_c = CString::new(trimmed).context("runtime directory contains NUL")?;
+            // SAFETY: valid NUL-terminated path; O_NOFOLLOW rejects symlinks at the leaf.
+            let base_fd = unsafe {
+                libc::open(
+                    base_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if base_fd < 0 {
+                return Err(io::Error::last_os_error()).context("open runtime directory");
+            }
+            // SAFETY: base_fd is a newly opened descriptor owned by us.
+            let base_fd = unsafe { OwnedFd::from_raw_fd(base_fd) };
+            verify_private_dir(&base_fd, "runtime directory")?;
+
+            if create {
+                // SAFETY: base_fd is a verified directory fd and SUBDIR is a valid C string.
+                let rc = unsafe { libc::mkdirat(base_fd.as_raw_fd(), SUBDIR.as_ptr(), 0o700) };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(err).context("create wpe-gallery runtime directory");
+                    }
+                }
+            }
+
+            // SAFETY: openat relative to verified base_fd with O_NOFOLLOW | O_DIRECTORY.
+            let sub_fd = unsafe {
+                libc::openat(
+                    base_fd.as_raw_fd(),
+                    SUBDIR.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if sub_fd < 0 {
+                let err = io::Error::last_os_error();
+                if !create && err.kind() == io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                return Err(err).context("open wpe-gallery runtime directory");
+            }
+            // SAFETY: sub_fd is a newly opened descriptor owned by us.
+            let sub_fd = unsafe { OwnedFd::from_raw_fd(sub_fd) };
+            verify_private_dir(&sub_fd, "wpe-gallery runtime directory")?;
+            Ok(Some(Self(sub_fd)))
+        }
+
+        pub fn read_bytes(&self, name: &CStr) -> Result<Option<Vec<u8>>> {
+            // SAFETY: O_NOFOLLOW rejects symlinks; O_NONBLOCK avoids blocking on FIFOs.
+            let fd = unsafe {
+                libc::openat(
+                    self.0.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                return Err(err).context("open runtime status file");
+            }
+            // SAFETY: fd is a newly opened descriptor owned by File.
+            let file = unsafe { File::from_raw_fd(fd) };
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_file() && meta.uid() == euid(),
+                "runtime status file must be a user-owned regular file"
+            );
+            let mut bytes = Vec::new();
+            file.take(MAX_RUNTIME_BYTES + 1).read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() as u64 <= MAX_RUNTIME_BYTES,
+                "runtime status file exceeds limit"
+            );
+            Ok(Some(bytes))
+        }
+
+        pub fn write_atomic(&self, name: &CStr, bytes: &[u8]) -> Result<()> {
+            let (tmp, mut file) = {
+                let mut created = None;
+                for _ in 0..16 {
+                    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp = CString::new(format!(".tmp-{}-{seq}", std::process::id())).unwrap();
+                    // SAFETY: O_CREAT | O_EXCL | O_NOFOLLOW creates a fresh 0600 file in our verified dir.
+                    let fd = unsafe {
+                        libc::openat(
+                            self.0.as_raw_fd(),
+                            tmp.as_ptr(),
+                            libc::O_WRONLY
+                                | libc::O_CREAT
+                                | libc::O_EXCL
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC,
+                            0o600,
+                        )
+                    };
+                    if fd >= 0 {
+                        // SAFETY: fd is a newly opened descriptor owned by File.
+                        created = Some((tmp, unsafe { File::from_raw_fd(fd) }));
+                        break;
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(err).context("create temporary runtime file");
+                    }
+                }
+                created.context("create unique temporary runtime file")?
+            };
+            if let Err(err) = file.write_all(bytes) {
+                drop(file);
+                self.remove(&tmp);
+                return Err(err).context("write runtime file");
+            }
+            drop(file);
+            // SAFETY: both names live inside the verified directory fd.
+            if unsafe {
+                libc::renameat(
+                    self.0.as_raw_fd(),
+                    tmp.as_ptr(),
+                    self.0.as_raw_fd(),
+                    name.as_ptr(),
+                )
+            } != 0
+            {
+                let err = io::Error::last_os_error();
+                self.remove(&tmp);
+                return Err(err).context("rename runtime file");
+            }
+            Ok(())
+        }
+
+        pub fn remove(&self, name: &CStr) {
+            // SAFETY: unlinkat inside our verified directory fd.
+            unsafe {
+                libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+const STATUS_FILE: &std::ffi::CStr = c"supervisor.json";
+#[cfg(unix)]
+const REQUEST_FILE: &std::ffi::CStr = c"request.json";
+
+#[cfg(unix)]
+pub fn read_supervisor_status() -> Option<SupervisorStatus> {
+    let dir = runtime_store::RuntimeDir::open(false).ok()??;
+    let bytes = dir.read_bytes(STATUS_FILE).ok()??;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(not(unix))]
+pub fn read_supervisor_status() -> Option<SupervisorStatus> {
+    None
+}
+
+pub fn read_live_supervisor_status() -> Option<SupervisorStatus> {
+    let status = read_supervisor_status()?;
+    process_alive(status.process).then_some(status)
+}
+
+#[cfg(unix)]
+pub(crate) fn write_apply_request(id: &str) -> Result<()> {
+    let Some(dir) = runtime_store::RuntimeDir::open(true)? else {
+        return Ok(());
+    };
+    let bytes = serde_json::to_vec(&ApplyRequest { id: id.into() })?;
+    dir.write_atomic(REQUEST_FILE, &bytes)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn write_apply_request(_id: &str) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn clear_apply_request_if(id: &str) {
+    let Ok(Some(dir)) = runtime_store::RuntimeDir::open(false) else {
+        return;
+    };
+    let Ok(Some(bytes)) = dir.read_bytes(REQUEST_FILE) else {
+        return;
+    };
+    if serde_json::from_slice::<ApplyRequest>(&bytes).is_ok_and(|req| req.id == id) {
+        dir.remove(REQUEST_FILE);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn clear_apply_request_if(_id: &str) {}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn take_apply_request() -> Option<ApplyRequest> {
+    let dir = runtime_store::RuntimeDir::open(false).ok()??;
+    let bytes = dir.read_bytes(REQUEST_FILE).ok()??;
+    let req: ApplyRequest = serde_json::from_slice(&bytes).ok()?;
+    dir.remove(REQUEST_FILE);
+    Some(req)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn write_supervisor_status(status: &SupervisorStatus) -> Result<()> {
+    let Some(dir) = runtime_store::RuntimeDir::open(true)? else {
+        return Ok(());
+    };
+    let bytes = serde_json::to_vec(status)?;
+    dir.write_atomic(STATUS_FILE, &bytes)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn clear_supervisor_status() {
+    if let Ok(Some(dir)) = runtime_store::RuntimeDir::open(false) {
+        dir.remove(STATUS_FILE);
+    }
+}
 
 fn previous_path() -> PathBuf {
     library::config_path().with_file_name("last-safe-assignments.json")
@@ -39,22 +414,23 @@ fn legacy(outputs: &[Output]) -> Result<Config> {
     );
     Ok(config)
 }
+struct Selection {
+    selected: Config,
+    paths: BTreeMap<String, PathBuf>,
+    fallbacks: Config,
+}
 /// Picks a verified wallpaper per enabled output and the connector each renders on.
 ///
 /// Each output takes its identity entry, else its connector entry; when that wallpaper fails
 /// verification only its last-safe entries (identity, then connector) are tried. The paths are
 /// keyed by connector.
-fn choose<F>(
-    requested: &Config,
-    previous: &Config,
-    outputs: &[Output],
-    mut verify: F,
-) -> (Config, BTreeMap<String, PathBuf>)
+fn choose<F>(requested: &Config, previous: &Config, outputs: &[Output], mut verify: F) -> Selection
 where
     F: FnMut(&str) -> Result<PathBuf>,
 {
     let mut selected = Config::default();
     let mut paths = BTreeMap::new();
+    let mut fallbacks = Config::default();
     let present = |key: &String| outputs.iter().any(|o| o.identity.as_ref() == Some(key));
     for key in requested.displays.keys().filter(|k| !present(k)) {
         eprintln!("wallpaperengine-start: {key}: not connected");
@@ -77,9 +453,9 @@ where
             .identity
             .as_ref()
             .and_then(|i| previous.displays.get(i));
-        let fallbacks = [by_identity, previous.outputs.get(connector)];
+        let backup_candidates = [by_identity, previous.outputs.get(connector)];
         for (index, assignment) in std::iter::once(wanted)
-            .chain(fallbacks.into_iter().flatten())
+            .chain(backup_candidates.into_iter().flatten())
             .enumerate()
         {
             if !assignment.properties.is_empty() {
@@ -93,6 +469,7 @@ where
                             "wallpaperengine-start: {connector}: falling back to last safe assignment {}",
                             assignment.wallpaper_id
                         );
+                        fallbacks.insert(output, assignment.clone());
                     }
                     selected.insert(output, assignment.clone());
                     paths.insert(connector.clone(), path);
@@ -105,7 +482,11 @@ where
             }
         }
     }
-    (selected, paths)
+    Selection {
+        selected,
+        paths,
+        fallbacks,
+    }
 }
 /// Keeps the last-safe entries of displays and connectors absent this launch.
 fn keep_absent(selected: &mut Config, previous: &Config, outputs: &[Output]) {
@@ -126,7 +507,26 @@ fn keep_absent(selected: &mut Config, previous: &Config, outputs: &[Output]) {
         }
     }
 }
-pub fn arguments(record: bool) -> Result<Vec<String>> {
+fn verify_runnable(id: &str) -> Result<PathBuf> {
+    let path = safety::verify(id)?;
+    library::check_runnable(&path).with_context(|| format!("Workshop {id}"))?;
+    Ok(path)
+}
+pub(crate) struct LaunchPlan {
+    pub args: Vec<String>,
+    pub selected: Config,
+    pub fallbacks: Config,
+    previous: Config,
+    outputs: Vec<Output>,
+}
+impl LaunchPlan {
+    pub fn record_last_safe(&self) -> Result<()> {
+        let mut selected = self.selected.clone();
+        keep_absent(&mut selected, &self.previous, &self.outputs);
+        library::write_config(&previous_path(), &selected)
+    }
+}
+pub(crate) fn plan() -> Result<LaunchPlan> {
     let previous = library::load_config(&previous_path()).unwrap_or_else(|e| {
         eprintln!("wallpaperengine-start: cannot load last-safe assignments: {e:#}");
         Config::default()
@@ -159,7 +559,11 @@ pub fn arguments(record: bool) -> Result<Vec<String>> {
             .collect()
     });
     ensure!(!outputs.is_empty(), "no enabled output");
-    let (mut selected, paths) = choose(&requested, &previous, &outputs, safety::verify);
+    let Selection {
+        selected,
+        paths,
+        fallbacks,
+    } = choose(&requested, &previous, &outputs, verify_runnable);
     ensure!(
         !selected.is_empty(),
         "no reviewed-safe, hash-matching assignment; renderer not started"
@@ -175,6 +579,8 @@ pub fn arguments(record: bool) -> Result<Vec<String>> {
         "--fps".into(),
         fps,
         "--fullscreen-pause-only-active".into(),
+        "--fullscreen-pause-ignore-appid".into(),
+        crate::APP_ID.into(),
         "--scaling".into(),
         "fill".into(),
     ];
@@ -188,17 +594,16 @@ pub fn arguments(record: bool) -> Result<Vec<String>> {
             "fill".into(),
         ]);
     }
-    if record {
-        keep_absent(&mut selected, &previous, &outputs);
-        let path = previous_path();
-        let parent = path.parent().unwrap();
-        fs::create_dir_all(parent)?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer_pretty(&mut temp, &selected)?;
-        temp.as_file().sync_all()?;
-        temp.persist(path)?;
-    }
-    Ok(args)
+    Ok(LaunchPlan {
+        args,
+        selected,
+        fallbacks,
+        previous,
+        outputs,
+    })
+}
+pub fn arguments() -> Result<Vec<String>> {
+    Ok(plan()?.args)
 }
 /// Runs the renderer under the make-before-break supervisor (see `supervisor`).
 pub fn launch() -> Result<()> {
@@ -247,27 +652,32 @@ mod tests {
     fn revalidates_fallback_and_stops_if_both_unsafe() {
         let outputs = [output("TEST-1", None)];
         let (requested, previous) = (by_connector("TEST-1", "456"), by_connector("TEST-1", "123"));
-        let (selected, _) = choose(&requested, &previous, &outputs, |id| {
+        let selection = choose(&requested, &previous, &outputs, |id| {
             ensure!(id == "123", "unreviewed");
             at(id)
         });
-        assert_eq!(selected.outputs["TEST-1"].wallpaper_id, "123");
-        let (selected, _) = choose(&requested, &previous, &outputs, |_| {
+        assert_eq!(selection.selected.outputs["TEST-1"].wallpaper_id, "123");
+        assert_eq!(selection.fallbacks.outputs["TEST-1"].wallpaper_id, "123");
+        let selection = choose(&requested, &previous, &outputs, |_| {
             anyhow::bail!("changed after review")
         });
-        assert!(selected.is_empty());
+        assert!(selection.selected.is_empty());
     }
     #[test]
     fn display_entries_follow_the_display_to_its_new_connector() {
         let outputs = [output("DP-6", Some(DISPLAY))];
-        let (selected, paths) = choose(
+        let selection = choose(
             &by_display(DISPLAY, "123"),
             &Config::default(),
             &outputs,
             at,
         );
-        assert_eq!(paths["DP-6"], PathBuf::from("/fixture/123"));
-        assert_eq!(selected.displays.keys().collect::<Vec<_>>(), [DISPLAY]);
+        assert_eq!(selection.paths["DP-6"], PathBuf::from("/fixture/123"));
+        assert_eq!(
+            selection.selected.displays.keys().collect::<Vec<_>>(),
+            [DISPLAY]
+        );
+        assert!(selection.fallbacks.is_empty());
     }
     #[test]
     fn display_entry_wins_over_a_stale_connector_entry() {
@@ -277,39 +687,40 @@ mod tests {
         requested
             .outputs
             .extend(by_connector("DP-3", "333").outputs);
-        let (_, paths) = choose(&requested, &Config::default(), &outputs, at);
-        assert_eq!(paths.len(), 1);
-        assert_eq!(paths["DP-6"], PathBuf::from("/fixture/222"));
+        let selection = choose(&requested, &Config::default(), &outputs, at);
+        assert_eq!(selection.paths.len(), 1);
+        assert_eq!(selection.paths["DP-6"], PathBuf::from("/fixture/222"));
         // A rejected display entry falls back to last safe, never to the stale connector entry.
-        let (selected, paths) = choose(&requested, &Config::default(), &outputs, |id| {
+        let selection = choose(&requested, &Config::default(), &outputs, |id| {
             ensure!(id != "222", "unreviewed");
             at(id)
         });
-        assert!(paths.is_empty() && selected.is_empty());
+        assert!(selection.paths.is_empty() && selection.selected.is_empty());
     }
     #[test]
     fn a_rejected_display_backup_still_tries_the_connector_backup() {
         let outputs = [output("DP-6", Some(DISPLAY))];
         let mut previous = by_display(DISPLAY, "789");
         previous.outputs = by_connector("DP-6", "123").outputs;
-        let (selected, _) = choose(&by_display(DISPLAY, "456"), &previous, &outputs, |id| {
+        let selection = choose(&by_display(DISPLAY, "456"), &previous, &outputs, |id| {
             ensure!(id == "123", "unreviewed");
             at(id)
         });
-        assert_eq!(selected.displays[DISPLAY].wallpaper_id, "123");
+        assert_eq!(selection.selected.displays[DISPLAY].wallpaper_id, "123");
+        assert_eq!(selection.fallbacks.displays[DISPLAY].wallpaper_id, "123");
     }
     #[test]
     fn a_connector_named_like_a_display_never_takes_its_entry() {
         // A niri virtual output may be named anything; without an identity it only matches
         // connector entries.
         let outputs = [output(DISPLAY, None)];
-        let (selected, paths) = choose(
+        let selection = choose(
             &by_display(DISPLAY, "123"),
             &Config::default(),
             &outputs,
             at,
         );
-        assert!(paths.is_empty() && selected.is_empty());
+        assert!(selection.paths.is_empty() && selection.selected.is_empty());
     }
     #[test]
     fn recording_keeps_absent_displays_backups() {
@@ -332,5 +743,66 @@ mod tests {
         assert_eq!(pick(DISPLAY), "DP-6");
         assert_eq!(pick("DP-6"), "DP-6");
         assert_eq!(legacy_output(&outputs, None).unwrap().name, DISPLAY);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn runtime_store_enforces_private_dir_regular_files_and_no_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("run");
+        std::fs::create_dir(&base).unwrap();
+
+        // Loose permissions on XDG_RUNTIME_DIR are rejected.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(runtime_store::RuntimeDir::open_in(&base, true).is_err());
+
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = runtime_store::RuntimeDir::open_in(&base, true)
+            .unwrap()
+            .unwrap();
+        dir.write_atomic(STATUS_FILE, br#"{"ok":true}"#).unwrap();
+        assert_eq!(
+            dir.read_bytes(STATUS_FILE).unwrap().as_deref(),
+            Some(br#"{"ok":true}"#.as_slice())
+        );
+
+        // Symlinked status file is rejected.
+        let sub = base.join("wpe-gallery");
+        let outside = temp.path().join("outside");
+        std::fs::write(&outside, b"{}").unwrap();
+        std::fs::remove_file(sub.join("supervisor.json")).unwrap();
+        std::os::unix::fs::symlink(&outside, sub.join("supervisor.json")).unwrap();
+        assert!(dir.read_bytes(STATUS_FILE).is_err());
+
+        // FIFO status file is rejected immediately without blocking.
+        std::fs::remove_file(sub.join("supervisor.json")).unwrap();
+        let fifo = std::ffi::CString::new(sub.join("supervisor.json").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(dir.read_bytes(STATUS_FILE).is_err());
+
+        // Symlinked XDG_RUNTIME_DIR (even with a trailing slash) is rejected.
+        let linked_base = temp.path().join("linked-run");
+        std::os::unix::fs::symlink(&base, &linked_base).unwrap();
+        assert!(runtime_store::RuntimeDir::open_in(&linked_base, false).is_err());
+        let linked_base_slash = PathBuf::from(format!("{}/", linked_base.display()));
+        assert!(runtime_store::RuntimeDir::open_in(&linked_base_slash, false).is_err());
+
+        // Symlinked wpe-gallery subdir is rejected.
+        std::fs::remove_dir_all(&sub).unwrap();
+        let other = temp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&other, &sub).unwrap();
+        assert!(runtime_store::RuntimeDir::open_in(&base, false).is_err());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_identity_detects_mismatched_start_time() {
+        let me = current_process_id();
+        assert!(process_alive(me));
+        assert!(!process_alive(ProcessId {
+            pid: me.pid,
+            start_time: me.start_time.wrapping_add(1),
+        }));
     }
 }

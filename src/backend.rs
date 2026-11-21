@@ -1,5 +1,16 @@
+use crate::renderer::{ProcessId, SupervisorState, SupervisorStatus};
 use anyhow::{Context, Result};
 use serde::Serialize;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const RELOAD_POLL: Duration = Duration::from_millis(25);
+/// How long an idle supervisor has to acknowledge a reload before we conclude it did not receive it.
+const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum total wait for a busy supervisor finishing a prior reload to acknowledge ours.
+const BUSY_ACK_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bounded handoff window while a restarted supervisor replaces an exiting one.
+const RESTART_HANDOFF: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Output {
     /// Connector name (`DP-3`); compositors may renumber it across boots and driver updates.
@@ -72,6 +83,222 @@ fn niri_outputs() -> Option<Vec<Output>> {
         .collect();
     Some(outputs)
 }
+#[derive(Debug, PartialEq, Eq)]
+enum WaitOutcome {
+    Presented(SupervisorStatus),
+    Failed { message: String, rollback: bool },
+}
+
+fn wait_for_supervisor<R, A>(
+    before: &SupervisorStatus,
+    request_id: &str,
+    ack_timeout: Duration,
+    restart_handoff: Duration,
+    mut read: R,
+    mut alive: A,
+) -> WaitOutcome
+where
+    R: FnMut() -> Option<SupervisorStatus>,
+    A: FnMut(ProcessId) -> bool,
+{
+    let mut watched = before.process;
+    let mut acknowledged: Option<u64> = None;
+    let mut ack_deadline = Instant::now() + ack_timeout;
+    let busy_ack_deadline = Instant::now() + BUSY_ACK_TIMEOUT.max(ack_timeout);
+    let mut handoff_deadline: Option<Instant> = None;
+    let finish_if_terminal = |status: SupervisorStatus, default_msg: &str| match status.state {
+        SupervisorState::Presenting => Some(WaitOutcome::Presented(status)),
+        SupervisorState::Failed => Some(WaitOutcome::Failed {
+            message: status.message.unwrap_or_else(|| default_msg.into()),
+            rollback: true,
+        }),
+        SupervisorState::Starting => None,
+    };
+    loop {
+        let mut supervisor_busy = false;
+        if let Some(status) = read() {
+            if status.request_id.as_deref() == Some(request_id) {
+                acknowledged = Some(status.generation);
+                watched = status.process;
+                handoff_deadline = None;
+                if let Some(done) = finish_if_terminal(
+                    status,
+                    "Renderer failed to apply wallpaper; inspect `journalctl --user -u linux-wallpaperengine.service`.",
+                ) {
+                    return done;
+                }
+            } else if let Some(acked_gen) = acknowledged {
+                if status.process == watched && status.generation > acked_gen {
+                    return WaitOutcome::Failed {
+                        message: "Apply was superseded by another reload.".into(),
+                        rollback: false,
+                    };
+                }
+                if status.process != watched {
+                    return WaitOutcome::Failed {
+                        message: "Wallpaper renderer service restarted before presenting.".into(),
+                        rollback: status.request_id.is_none(),
+                    };
+                }
+            } else if status.process != watched && alive(status.process) {
+                watched = status.process;
+                handoff_deadline = None;
+                ack_deadline = Instant::now() + ack_timeout;
+            } else if status.process == watched && status.state == SupervisorState::Starting {
+                // Supervisor is finishing an earlier reload; our SIGHUP is queued behind it.
+                supervisor_busy = true;
+                ack_deadline = (Instant::now() + ack_timeout).min(busy_ack_deadline);
+            }
+        }
+        if !alive(watched) {
+            if let Some(status) = read() {
+                if status.request_id.as_deref() == Some(request_id) {
+                    if let Some(done) = finish_if_terminal(
+                        status.clone(),
+                        "Wallpaper renderer service stopped before presenting.",
+                    ) {
+                        return done;
+                    }
+                    if status.process != watched && alive(status.process) {
+                        acknowledged = Some(status.generation);
+                        watched = status.process;
+                        handoff_deadline = None;
+                        continue;
+                    }
+                } else if acknowledged.is_none()
+                    && status.process != watched
+                    && alive(status.process)
+                {
+                    watched = status.process;
+                    handoff_deadline = None;
+                    ack_deadline = Instant::now() + ack_timeout;
+                    continue;
+                }
+            }
+            if acknowledged.is_some() {
+                // This process already consumed request_id and exited without presenting.
+                return WaitOutcome::Failed {
+                    message: "Wallpaper renderer service stopped before presenting.".into(),
+                    rollback: true,
+                };
+            }
+            let deadline =
+                *handoff_deadline.get_or_insert_with(|| Instant::now() + restart_handoff);
+            if Instant::now() >= deadline {
+                return WaitOutcome::Failed {
+                    message: "Wallpaper renderer service stopped before presenting.".into(),
+                    rollback: true,
+                };
+            }
+        } else {
+            handoff_deadline = None;
+            let now = Instant::now();
+            if acknowledged.is_none()
+                && ((!supervisor_busy && now >= ack_deadline) || now >= busy_ack_deadline)
+            {
+                return WaitOutcome::Failed {
+                    message: "Wallpaper renderer did not respond to reload.".into(),
+                    rollback: true,
+                };
+            }
+        }
+        std::thread::sleep(RELOAD_POLL);
+    }
+}
+
+fn verify_target_presented(
+    status: &SupervisorStatus,
+    output: &Output,
+    wallpaper: &str,
+) -> Result<()> {
+    let applied = status
+        .presented
+        .get_exact(output)
+        .is_some_and(|a| a.wallpaper_id == wallpaper)
+        && status.fallbacks.get_exact(output).is_none();
+    anyhow::ensure!(
+        applied,
+        "Wallpaper was not applied to {} (display disconnected or rejected by launcher).",
+        output.label()
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_with<B, F, W, C, R, A>(
+    config_path: &Path,
+    output: &Output,
+    wallpaper: &str,
+    request_id: &str,
+    mut read_before: B,
+    mut write_request: W,
+    mut clear_request: C,
+    mut reload_service: F,
+    read_status: R,
+    alive: A,
+    ack_timeout: Duration,
+    restart_handoff: Duration,
+) -> Result<()>
+where
+    B: FnMut() -> Option<SupervisorStatus>,
+    W: FnMut(&str) -> Result<()>,
+    C: FnMut(&str),
+    F: FnMut() -> Result<()>,
+    R: FnMut() -> Option<SupervisorStatus>,
+    A: FnMut(ProcessId) -> bool,
+{
+    let lock = crate::library::lock_config(config_path)?;
+    let before = read_before();
+    let undo = crate::library::save_assignment_locked(&lock, config_path, output, wallpaper)?;
+    let rollback = || {
+        if let Err(e) = crate::library::restore_assignment_locked(&lock, config_path, &undo) {
+            log::warn!("Cannot restore previous assignment after apply failure: {e:#}");
+        }
+    };
+    if before.is_some()
+        && let Err(e) = write_request(request_id)
+    {
+        rollback();
+        return Err(e);
+    }
+    if let Err(e) = reload_service() {
+        if before.is_some() {
+            clear_request(request_id);
+        }
+        rollback();
+        return Err(e);
+    }
+    if let Some(before) = before {
+        let outcome = wait_for_supervisor(
+            &before,
+            request_id,
+            ack_timeout,
+            restart_handoff,
+            read_status,
+            alive,
+        );
+        clear_request(request_id);
+        match outcome {
+            WaitOutcome::Presented(status) => {
+                if let Err(e) = verify_target_presented(&status, output, wallpaper) {
+                    rollback();
+                    return Err(e);
+                }
+            }
+            WaitOutcome::Failed {
+                message,
+                rollback: should_rollback,
+            } => {
+                if should_rollback {
+                    rollback();
+                }
+                anyhow::bail!("{message}");
+            }
+        }
+    }
+    Ok(())
+}
+
 pub trait ApplyBackend {
     fn apply(&self, output: &Output, wallpaper: &str) -> Result<()>;
 }
@@ -82,24 +309,41 @@ impl ApplyBackend for Platform {
             cfg!(target_os = "linux"),
             "Apply is currently supported on Linux only"
         );
-        crate::safety::verify(wallpaper)?;
-        crate::library::save_assignment(&crate::library::config_path(), output, wallpaper)?;
-        // Reload swaps renderers without a bare-background gap; units without
-        // ExecReload, or not running, are restarted instead.
-        let result = std::process::Command::new("systemctl")
-            .args([
-                "--user",
-                "reload-or-restart",
-                "linux-wallpaperengine.service",
-            ])
-            .output()
-            .context("start systemctl")?;
-        anyhow::ensure!(
-            result.status.success(),
-            "Assignment saved, but service reload failed: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        Ok(())
+        let path = crate::safety::verify(wallpaper)?;
+        crate::library::check_runnable(&path)?;
+        let config_path = crate::library::config_path();
+        let request_id = crate::renderer::new_request_id();
+        apply_with(
+            &config_path,
+            output,
+            wallpaper,
+            &request_id,
+            crate::renderer::read_live_supervisor_status,
+            crate::renderer::write_apply_request,
+            crate::renderer::clear_apply_request_if,
+            || {
+                // Reload swaps renderers without a bare-background gap; units without
+                // ExecReload, or not running, are restarted instead.
+                let result = std::process::Command::new("systemctl")
+                    .args([
+                        "--user",
+                        "reload-or-restart",
+                        "linux-wallpaperengine.service",
+                    ])
+                    .output()
+                    .context("start systemctl")?;
+                anyhow::ensure!(
+                    result.status.success(),
+                    "Service reload failed: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                Ok(())
+            },
+            crate::renderer::read_supervisor_status,
+            crate::renderer::process_alive,
+            ACK_TIMEOUT,
+            RESTART_HANDOFF,
+        )
     }
 }
 pub fn outputs() -> Vec<Output> {
@@ -263,6 +507,311 @@ mod tests {
         assert_eq!(
             output("HEADLESS-1", "headless", "Unknown", "").label(),
             "HEADLESS-1"
+        );
+    }
+    #[test]
+    fn wait_for_supervisor_tracks_request_id_restart_handoff_and_supervisor_deadline() {
+        let p1 = ProcessId {
+            pid: 42,
+            start_time: 100,
+        };
+        let p2 = ProcessId {
+            pid: 43,
+            start_time: 200,
+        };
+        let before = SupervisorStatus {
+            process: p1,
+            generation: 3,
+            request_id: Some("old-req".into()),
+            state: SupervisorState::Starting,
+            presented: Default::default(),
+            fallbacks: Default::default(),
+            message: None,
+        };
+
+        // R1: Prior reload presenting does not satisfy our request; later failure is caught.
+        let mut step = 0;
+        let outcome = wait_for_supervisor(
+            &before,
+            "req-4",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            || {
+                step += 1;
+                Some(match step {
+                    1 => SupervisorStatus {
+                        process: p1,
+                        generation: 3,
+                        request_id: Some("old-req".into()),
+                        state: SupervisorState::Presenting,
+                        presented: Default::default(),
+                        fallbacks: Default::default(),
+                        message: None,
+                    },
+                    2 => SupervisorStatus {
+                        process: p1,
+                        generation: 4,
+                        request_id: Some("req-4".into()),
+                        state: SupervisorState::Starting,
+                        presented: Default::default(),
+                        fallbacks: Default::default(),
+                        message: None,
+                    },
+                    _ => SupervisorStatus {
+                        process: p1,
+                        generation: 4,
+                        request_id: Some("req-4".into()),
+                        state: SupervisorState::Failed,
+                        presented: Default::default(),
+                        fallbacks: Default::default(),
+                        message: Some("exit status: 1".into()),
+                    },
+                })
+            },
+            |_| true,
+        );
+        assert_eq!(
+            outcome,
+            WaitOutcome::Failed {
+                message: "exit status: 1".into(),
+                rollback: true,
+            }
+        );
+
+        // R6: Restart handoff survives old PID exiting before new supervisor publishes Starting.
+        let mut step = 0;
+        let outcome = wait_for_supervisor(
+            &before,
+            "req-restart",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            || {
+                step += 1;
+                match step {
+                    1 | 2 => None,
+                    3 => Some(SupervisorStatus {
+                        process: p2,
+                        generation: 1,
+                        request_id: Some("req-restart".into()),
+                        state: SupervisorState::Starting,
+                        presented: Default::default(),
+                        fallbacks: Default::default(),
+                        message: None,
+                    }),
+                    _ => Some(SupervisorStatus {
+                        process: p2,
+                        generation: 1,
+                        request_id: Some("req-restart".into()),
+                        state: SupervisorState::Presenting,
+                        presented: Default::default(),
+                        fallbacks: Default::default(),
+                        message: None,
+                    }),
+                }
+            },
+            |proc| proc == p2,
+        );
+        assert!(matches!(outcome, WaitOutcome::Presented(_)));
+
+        // R7: Once acknowledged, supervisor owns the deadline beyond ack_timeout.
+        let mut step = 0;
+        let outcome = wait_for_supervisor(
+            &before,
+            "req-slow",
+            Duration::from_millis(20),
+            Duration::from_secs(1),
+            || {
+                step += 1;
+                Some(SupervisorStatus {
+                    process: p1,
+                    generation: 4,
+                    request_id: Some("req-slow".into()),
+                    state: if step < 4 {
+                        SupervisorState::Starting
+                    } else {
+                        SupervisorState::Presenting
+                    },
+                    presented: Default::default(),
+                    fallbacks: Default::default(),
+                    message: None,
+                })
+            },
+            |_| true,
+        );
+        assert!(matches!(outcome, WaitOutcome::Presented(_)));
+
+        // Supervisor dying after acknowledging request_id fails and rolls back even if a new
+        // process immediately starts with request_id: None.
+        let mut step = 0;
+        let outcome = wait_for_supervisor(
+            &before,
+            "req-crash",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            || {
+                step += 1;
+                Some(match step {
+                    1 => SupervisorStatus {
+                        process: p1,
+                        generation: 4,
+                        request_id: Some("req-crash".into()),
+                        state: SupervisorState::Starting,
+                        presented: Default::default(),
+                        fallbacks: Default::default(),
+                        message: None,
+                    },
+                    _ => SupervisorStatus {
+                        process: p2,
+                        generation: 1,
+                        request_id: None,
+                        state: SupervisorState::Starting,
+                        presented: Default::default(),
+                        fallbacks: Default::default(),
+                        message: None,
+                    },
+                })
+            },
+            |proc| proc == p2,
+        );
+        assert!(matches!(
+            outcome,
+            WaitOutcome::Failed { rollback: true, .. }
+        ));
+    }
+
+    #[test]
+    fn apply_with_rolls_back_on_service_error_and_omitted_or_fallback_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("assignments.json");
+        let target = Output {
+            name: "DP-6".into(),
+            identity: Some("Acme Vista AC1".into()),
+            ..Default::default()
+        };
+        let other = Output {
+            name: "DP-2".into(),
+            ..Default::default()
+        };
+        let p1 = ProcessId {
+            pid: 42,
+            start_time: 100,
+        };
+        let before = SupervisorStatus {
+            process: p1,
+            generation: 1,
+            request_id: None,
+            state: SupervisorState::Presenting,
+            presented: Default::default(),
+            fallbacks: Default::default(),
+            message: None,
+        };
+
+        // R4 + R3: systemctl error rolls back first Apply by deleting assignments.json.
+        let err = apply_with(
+            &path,
+            &target,
+            "222",
+            "req-cmd-fail",
+            || Some(before.clone()),
+            |_| Ok(()),
+            |_| {},
+            || anyhow::bail!("Service reload failed"),
+            || None,
+            |_| true,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("Service reload failed"));
+        assert!(!path.exists());
+
+        // R2: Disconnected target omitted from presented config triggers error and rollback.
+        crate::library::save_assignment(&path, &target, "111").unwrap();
+        let mut only_other = crate::library::Config::default();
+        only_other.insert(
+            &other,
+            crate::library::Assignment {
+                wallpaper_id: "999".into(),
+                ..Default::default()
+            },
+        );
+        let err = apply_with(
+            &path,
+            &target,
+            "222",
+            "req-omitted",
+            || Some(before.clone()),
+            |_| Ok(()),
+            |_| {},
+            || Ok(()),
+            || {
+                Some(SupervisorStatus {
+                    process: p1,
+                    generation: 2,
+                    request_id: Some("req-omitted".into()),
+                    state: SupervisorState::Presenting,
+                    presented: only_other.clone(),
+                    fallbacks: Default::default(),
+                    message: None,
+                })
+            },
+            |_| true,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("was not applied"));
+        assert_eq!(
+            crate::library::load_config(&path)
+                .unwrap()
+                .get(&target)
+                .unwrap()
+                .wallpaper_id,
+            "111"
+        );
+
+        // R2: Fallback on target display triggers error and rollback even if ID matched.
+        let mut with_target = crate::library::Config::default();
+        with_target.insert(
+            &target,
+            crate::library::Assignment {
+                wallpaper_id: "222".into(),
+                ..Default::default()
+            },
+        );
+        let err = apply_with(
+            &path,
+            &target,
+            "222",
+            "req-fallback",
+            || Some(before.clone()),
+            |_| Ok(()),
+            |_| {},
+            || Ok(()),
+            || {
+                Some(SupervisorStatus {
+                    process: p1,
+                    generation: 2,
+                    request_id: Some("req-fallback".into()),
+                    state: SupervisorState::Presenting,
+                    presented: with_target.clone(),
+                    fallbacks: with_target.clone(),
+                    message: None,
+                })
+            },
+            |_| true,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("was not applied"));
+        assert_eq!(
+            crate::library::load_config(&path)
+                .unwrap()
+                .get(&target)
+                .unwrap()
+                .wallpaper_id,
+            "111"
         );
     }
 }

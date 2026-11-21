@@ -199,10 +199,14 @@ impl Gallery {
         Some((output.label(), &assignment.wallpaper_id))
     }
 
+    fn can_apply(&self, index: usize) -> bool {
+        self.safety[index].allowed && self.items[index].unsupported.is_none()
+    }
+
     fn rebuild_visible(&mut self, cx: &mut Context<Self>) {
         let was_shown = self.visible.contains(&self.selected);
         self.visible = (0..self.items.len())
-            .filter(|i| !self.safe_only || self.safety[*i].allowed)
+            .filter(|i| !self.safe_only || self.can_apply(*i))
             .collect();
         let shown = self.visible.contains(&self.selected);
         if !shown {
@@ -279,9 +283,10 @@ impl Gallery {
                 self.verification = Verification::Ready;
                 // Earlier results inserted tiles above the selection.
                 self.scroll_selection = true;
+                let safe = self.safety.iter().filter(|s| s.allowed).count();
+                let runnable = (0..self.items.len()).filter(|&i| self.can_apply(i)).count();
                 eprintln!(
-                    "Whitelist verification complete: {} of {} wallpapers safe",
-                    self.safety.iter().filter(|s| s.allowed).count(),
+                    "Whitelist verification complete: {safe} of {} wallpapers safe ({runnable} runnable)",
                     self.items.len()
                 );
             }
@@ -465,6 +470,11 @@ impl Gallery {
         let Some(item) = self.items.get(self.selected) else {
             return;
         };
+        if let Some(reason) = &item.unsupported {
+            self.status = format!("Apply unavailable: {reason}");
+            cx.notify();
+            return;
+        }
         if !self.safety[self.selected].allowed {
             self.status = format!("Apply refused: {}", self.safety[self.selected].reason);
             cx.notify();
@@ -486,7 +496,7 @@ impl Gallery {
             let result = job.await;
             _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                // The backend can persist the assignment even when the service reload fails.
+                // Reload assignments so the UI reflects either the new assignment or a rollback.
                 this.assignments = Self::read_assignments();
                 if result.is_err() {
                     this.recheck(index, cx);
@@ -549,7 +559,7 @@ fn main() -> anyhow::Result<()> {
         return renderer::launch();
     }
     if args.get(1).is_some_and(|a| a == "--renderer-args") {
-        println!("{}", serde_json::to_string(&renderer::arguments(false)?)?);
+        println!("{}", serde_json::to_string(&renderer::arguments()?)?);
         return Ok(());
     }
     let (items, warnings) = library::scan();
@@ -604,7 +614,7 @@ fn main() -> anyhow::Result<()> {
                         title: Some("WPE Gallery".into()),
                         ..Default::default()
                     }),
-                    app_id: Some("io.github.poipoi300.wpe-gallery".into()),
+                    app_id: Some(wpe_gallery::APP_ID.into()),
                     window_min_size: Some(size(px(760.), px(520.))),
                     ..Default::default()
                 },
@@ -643,6 +653,7 @@ mod tests {
             directory: PathBuf::from("/fixture").join(id),
             title: format!("Fixture {id}"),
             kind: "scene".into(),
+            unsupported: None,
             tags: Vec::new(),
             description: String::new(),
             properties: serde_json::Value::Null,
@@ -724,5 +735,29 @@ mod tests {
         sender.unbounded_send(Update::Complete).unwrap();
         cx.run_until_parked();
         gallery.read_with(cx, |gallery, _| assert_eq!(gallery.selected, 0));
+    }
+    #[gpui::test]
+    fn unsupported_safe_item_is_hidden_in_safe_only_and_cannot_apply(cx: &mut TestAppContext) {
+        let mut preset = wallpaper("2");
+        preset.kind = "preset".into();
+        preset.unsupported = Some("Wallpaper Engine presets are not supported.".into());
+        let items = vec![wallpaper("1"), preset];
+        cx.update(ui::init);
+        let window = cx.add_window(|_, cx| Gallery::new(items, Vec::new(), Some(1), cx));
+        let gallery = window.root(cx).unwrap();
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        window
+            .update(cx, |gallery, _, cx| gallery.listen(receiver, None, cx))
+            .unwrap();
+        sender.unbounded_send(Update::Item(0, safe())).unwrap();
+        sender.unbounded_send(Update::Item(1, safe())).unwrap();
+        sender.unbounded_send(Update::Complete).unwrap();
+        cx.run_until_parked();
+        gallery.read_with(cx, |gallery, _| {
+            assert_eq!(gallery.visible, vec![0]);
+            assert_eq!(gallery.selected, 0);
+            assert!(gallery.can_apply(0));
+            assert!(!gallery.can_apply(1));
+        });
     }
 }

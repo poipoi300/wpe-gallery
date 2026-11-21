@@ -216,6 +216,16 @@ impl Gallery {
             .target_assignment()
             .filter(|(_, id)| *id == self.items[index].id);
         let status = &self.safety[index];
+        let unsupported = self.items[index].unsupported.is_some();
+        let warning_tag = |label: &'static str| {
+            Tag::custom(
+                rgb(0x322a24).into(),
+                rgb(0xf0d5bd).into(),
+                rgb(0x665647).into(),
+            )
+            .small()
+            .child(label)
+        };
         let hovered = self
             .hovered
             .filter(|(i, _)| *i == index)
@@ -271,17 +281,15 @@ impl Gallery {
                     ),
                 )
             })
-            .when(!status.allowed, |s| {
+            .when(!status.allowed || unsupported, |s| {
                 s.child(
-                    h_flex().absolute().top_2().left_2().child(
-                        Tag::custom(
-                            rgb(0x322a24).into(),
-                            rgb(0xf0d5bd).into(),
-                            rgb(0x665647).into(),
-                        )
-                        .small()
-                        .child(status.label),
-                    ),
+                    h_flex()
+                        .absolute()
+                        .top_2()
+                        .left_2()
+                        .gap_1()
+                        .when(!status.allowed, |row| row.child(warning_tag(status.label)))
+                        .when(unsupported, |row| row.child(warning_tag("Unsupported"))),
                 )
             });
         ListItem::new(("tile", index))
@@ -430,6 +438,8 @@ impl Gallery {
             .or_else(|| self.thumbnails.get(&self.selected)?.preview.as_ref())
             .map(|f| f.image.clone());
         let allowed = self.safety[self.selected].allowed;
+        let unsupported = item.unsupported.as_deref();
+        let applicable = allowed && unsupported.is_none();
         let preview_height = image.as_ref().map_or(180., |image| {
             let size = image.size(0);
             ((self.sidebar_width - 40.) * size.height.0 as f32 / size.width.0.max(1) as f32)
@@ -546,7 +556,16 @@ impl Gallery {
                                 )
                             })
                             .child(self.review(cx)),
-                    ),
+                    )
+                    .when_some(unsupported, |s, reason| {
+                        s.child(Divider::horizontal()).child(
+                            v_flex()
+                                .gap_1()
+                                .child(section("COMPATIBILITY"))
+                                .child(Label::new("Unsupported · Apply unavailable").font_medium())
+                                .child(muted(reason.to_owned())),
+                        )
+                    }),
             );
         let footer = v_flex()
             .flex_shrink_0()
@@ -572,7 +591,7 @@ impl Gallery {
                             |o| format!("Apply to {}", o.label()),
                         )
                     })
-                    .disabled(self.busy || !allowed || self.outputs.is_empty())
+                    .disabled(self.busy || !applicable || self.outputs.is_empty())
                     .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
             );
         pane.child(tools).child(body).child(footer)
