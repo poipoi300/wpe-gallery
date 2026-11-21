@@ -21,6 +21,12 @@ image = { version = "0.25", default-features = false, features = ["gif", "jpeg",
 tempfile = "3"
 
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 debug = 0
 
