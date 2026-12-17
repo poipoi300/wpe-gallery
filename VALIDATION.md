@@ -216,6 +216,58 @@ settings.
   capability probe and bounded help output.
 
 
+## Issue #6 fullscreen rules, automute and video decoding
+
+- Packaged linux-wallpaperengine `r643.a0ddce58-2` (Arch
+  `linux-wallpaperengine-git`). Its `--help` is kept as a unit-test fixture,
+  and every option the dialog uses is detected from it. A trimmed copy
+  without `--hwdec`, `--noautomute` and `--fullscreen-pause-ignore-appid`
+  checks the per-option fallback.
+- Fullscreen ignore list, real renderer: private headless Sway with two
+  640×480 outputs on Radeon `renderD129`, a private D-Bus session, no audio
+  server and the synthetic `vortex` scene on `HEADLESS-1`. A GTK 4 window
+  with app ID `org.example.FullscreenProbe` went fullscreen and focused on
+  `HEADLESS-2`. Two `HEADLESS-1` captures one second apart were compared.
+
+  | Ignore entries | Before | Probe fullscreen | After it closed |
+  | --- | --- | --- | --- |
+  | Gallery only | Moving | **Still** | Moving |
+  | Gallery and `FULLSCREENPROBE` | Moving | **Moving** | Moving |
+  | Gallery and `FULLSCREENPROBEX` | Moving | **Still** | Moving |
+
+  A matching part of the ID, in different case, kept the wallpaper playing.
+  A non-matching entry did not, and the gallery entry before it did not stop
+  the renderer from reading later entries. A pause on one display also
+  stopped the wallpaper on the other.
+- Parser-only, same renderer, `--list-properties` with a private D-Bus
+  session: `--volume 51 --noautomute --hwdec nvdec-copy`, `--silent --hwdec no`
+  and repeated `--fullscreen-pause-ignore-appid` entries exited 0. In this
+  mode the renderer also accepted an invalid `--hwdec vaapi`, so this run only
+  shows the flags parse. The renderer passes `--hwdec` to libmpv for video
+  wallpapers. Decoder behavior and automute were not exercised. The automute
+  description in the README follows the
+  [renderer source](https://github.com/Almamu/linux-wallpaperengine/blob/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe/src/WallpaperEngine/Audio/Drivers/Detectors/PulseAudioPlayingDetector.cpp#L29-L32).
+- Isolated GPUI desktop run in a private headless Sway session at 1280×800 and
+  820×560. The test started from a version 1 file that kept playing over
+  fullscreen apps. The ignore list and Other apps’ sound were disabled, each
+  with a hint. Choosing Pause enabled the list. Typing a volume enabled Other
+  apps’ sound without reopening the dialog. Save wrote version 2 with
+  `["mpv","steam_app_"]` from `mpv, steam_app_, MPV`, Keep sound, volume 40
+  and Software decoding. An entry of `-x` showed an error and left the file
+  byte-identical. Two-line ignore-list errors, `-x` at 1280×800 and a long
+  entry at 820×560, kept the whole dialog on screen. Errors quote at most 20
+  characters of an entry. A GPUI layout test checks that the ignore list
+  keeps its full width in both states. Before the layout fix the enabled list
+  was 18 px wide in that test.
+- Offline Rust cases: version 1 migration with the original bytes, unchanged
+  default arguments without probing, rejection and preservation of unknown
+  fields, newer versions and hostile entries (`-x`, `--screen-root`,
+  whitespace, commas, non-ASCII, length and count limits, repeats, the
+  gallery ID).
+  They also check one argument per entry, automute only above volume 0 with
+  volume support, and the launcher's argument preview. A hostile file falls
+  back to the defaults and is left byte-identical.
+
 ## Issue #4 playlists and schedules
 
 - Fake clocks and seeded shuffle cover ordered and randomized cycles, configured

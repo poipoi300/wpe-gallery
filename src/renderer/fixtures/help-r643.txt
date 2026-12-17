@@ -1,0 +1,67 @@
+Usage: linux-wallpaperengine [--help] [[--window VAR]...|[--screen-root VAR]...] [--screen-span VAR]... [--bg VAR]... [--playlist VAR]... [--scaling VAR]... [--clamp VAR]... [--layer VAR] [--fps VAR] [--hwdec VAR] [--no-fullscreen-pause] [--fullscreen-pause-only-active] [--fullscreen-pause-ignore-appid VAR]... [[--volume VAR]|[--silent]] [--noautomute] [--no-audio-processing] [--screenshot VAR] [--screenshot-delay VAR] [--assets-dir VAR] [--disable-particles] [--disable-mouse] [--disable-parallax] [--list-properties] [--set-property VAR]... [--dump-structure] [--render-debug VAR]... background id
+
+Positional arguments:
+  background id                    The background to use as default for screens with no background specified [nargs=0..1] [default: ""]
+
+Optional arguments:
+  -h, --help                       shows help message and exits 
+
+Background options (detailed usage):
+  -w, --window                     Window geometry to use for the given screen [may be repeated]
+  -r, --screen-root                The screen the following settings will have an effect on [may be repeated]
+  --screen-span                    Comma-separated list of screens to span a single wallpaper across [may be repeated]
+  -b, --bg                         After --screen-root or --screen-span, specifies the background to use [may be repeated]
+  --playlist                       Uses a playlist from wallpaper engine's config.json. If used after --screen-root it is applied to that screen, otherwise it is used in window mode. [may be repeated]
+  --scaling                        Scaling mode to use when rendering the background, this applies to the previous --window, --screen-root, or --screen-span output, or the default background if no other background is specified [may be repeated]
+  --clamp                          Clamp mode to use when rendering the background, this applies to the previous --window, --screen-root, or --screen-span output, or the default background if no other background is specified [may be repeated]
+  --layer                          Wayland-only: which wlr-layer-shell layer to anchor the wallpaper to (background, bottom, top, overlay). Default: bottom. Use 'background' on niri to pair with the `place-within-backdrop` layer-rule, otherwise the wallpaper will be cloned to every workspace in the overview. [nargs=0..1] [default: "bottom"]
+
+Performance options (detailed usage):
+  -f, --fps                        Limits the FPS to the given number, useful to keep battery consumption low [nargs=0..1] [default: 30]
+  --hwdec                          Selects the libmpv hardware decoder (auto, nvdec-copy, or no). Default: auto 
+  --no-fullscreen-pause            Prevents the background pausing when an app is fullscreen 
+  --fullscreen-pause-only-active   Wayland only: pause only when a fullscreen window is active (activated) 
+  --fullscreen-pause-ignore-appid  Wayland only: ignore fullscreen windows whose app_id contains this value (repeatable) [may be repeated]
+
+Sound settings (detailed usage):
+  -v, --volume                     Volume for all the sounds in the background [nargs=0..1] [default: 15]
+  -s, --silent                     Mutes all the sound the wallpaper might produce 
+  --noautomute                     Disables the automute when an app is playing sound 
+  --no-audio-processing            Disables audio processing for backgrounds 
+
+Screenshot options (detailed usage):
+  --screenshot                     Takes a screenshot of the background for it's use with tools like PyWAL [nargs=0..1] [default: ""]
+  --screenshot-delay               Frames to wait before taking the screenshot [nargs=0..1] [default: 5]
+
+Content options (detailed usage):
+  --assets-dir                     Folder where the assets are stored [nargs=0..1] [default: ""]
+
+Wallpaper configuration options (detailed usage):
+  --disable-particles              Disables particles for the backgrounds 
+  --disable-mouse                  Disables mouse interaction with the backgrounds 
+  --disable-parallax               Disables parallax effect for the backgrounds 
+  -l, --list-properties            List all the available properties and their configuration 
+  --property, --set-property       Overrides the default value of the given property [may be repeated]
+
+Debugging options (detailed usage):
+  -z, --dump-structure             Dumps the structure of the backgrounds 
+  --render-debug                   Scene render debug mode: base-only, no-solid-final, pass-log, object=<id>, skip-object=<id>, or skip-effect=<id>. Can be repeated. [may be repeated]
+
+Usage examples:
+  linux-wallpaperengine --screen-root HDMI-1 --bg 2317494988 --scaling fill --clamp border
+    Runs the background 2317494988 on screen HDMI-1, scaling it to fill the screen and clamping the UVs to the border
+
+  linux-wallpaperengine 2317494988
+    Previews the background 2317494988 on a window
+
+  linux-wallpaperengine --screen-root HDMI-1 --bg 2317494988 --screen-root HDMI-2 --bg 1108150151
+    Runs two backgrounds on two screens, one on HDMI-1 and the other on HDMI-2
+
+  linux-wallpaperengine --screen-root HDMI-1 --screen-root HDMI-2 2317494988
+    Runs the background 2317494988 on two screens, one on HDMI-1 and the other on HDMI-2
+
+  linux-wallpaperengine --screen-span HDMI-1,HDMI-2 --bg 2317494988 --scaling fill
+    Spans the background 2317494988 across HDMI-1 and HDMI-2 as a single stretched wallpaper
+
+
+
