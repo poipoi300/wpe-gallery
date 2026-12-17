@@ -195,3 +195,152 @@ fn scan_cli_preserves_warning_strings_and_emits_browsing_metadata() {
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].as_str().unwrap().contains("1002"));
 }
+
+fn synthetic_elf64(needed: &[&str], runpath: Option<&str>) -> Vec<u8> {
+    let mut strtab = vec![0u8];
+    let mut push_str = |s: &str| -> u64 {
+        let off = strtab.len() as u64;
+        strtab.extend_from_slice(s.as_bytes());
+        strtab.push(0);
+        off
+    };
+    let needed_offsets: Vec<u64> = needed.iter().map(|s| push_str(s)).collect();
+    let runpath_offset = runpath.map(&mut push_str);
+    let dyn_offset: u64 = 0x100;
+    let dyn_count = needed_offsets.len() + usize::from(runpath_offset.is_some()) + 3;
+    let dyn_size: u64 = (dyn_count * 16) as u64;
+    let strtab_offset: u64 = dyn_offset + dyn_size;
+    let strtab_vaddr: u64 = 0x400000 + strtab_offset;
+    let total_size = (strtab_offset as usize) + strtab.len();
+
+    let mut buf = vec![0u8; total_size];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1;
+    buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+    // PT_LOAD
+    let ph0 = 64;
+    buf[ph0..ph0 + 4].copy_from_slice(&1u32.to_le_bytes());
+    buf[ph0 + 4..ph0 + 8].copy_from_slice(&5u32.to_le_bytes());
+    buf[ph0 + 16..ph0 + 24].copy_from_slice(&0x400000u64.to_le_bytes());
+    buf[ph0 + 24..ph0 + 32].copy_from_slice(&0x400000u64.to_le_bytes());
+    buf[ph0 + 32..ph0 + 40].copy_from_slice(&(total_size as u64).to_le_bytes());
+    buf[ph0 + 40..ph0 + 48].copy_from_slice(&(total_size as u64).to_le_bytes());
+    buf[ph0 + 48..ph0 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+
+    // PT_DYNAMIC
+    let ph1 = 64 + 56;
+    buf[ph1..ph1 + 4].copy_from_slice(&2u32.to_le_bytes());
+    buf[ph1 + 4..ph1 + 8].copy_from_slice(&6u32.to_le_bytes());
+    buf[ph1 + 8..ph1 + 16].copy_from_slice(&dyn_offset.to_le_bytes());
+    buf[ph1 + 16..ph1 + 24].copy_from_slice(&(0x400000 + dyn_offset).to_le_bytes());
+    buf[ph1 + 24..ph1 + 32].copy_from_slice(&(0x400000 + dyn_offset).to_le_bytes());
+    buf[ph1 + 32..ph1 + 40].copy_from_slice(&dyn_size.to_le_bytes());
+    buf[ph1 + 40..ph1 + 48].copy_from_slice(&dyn_size.to_le_bytes());
+    buf[ph1 + 48..ph1 + 56].copy_from_slice(&8u64.to_le_bytes());
+
+    let mut cursor = dyn_offset as usize;
+    let mut push_dyn = |tag: i64, val: u64| {
+        buf[cursor..cursor + 8].copy_from_slice(&tag.to_le_bytes());
+        buf[cursor + 8..cursor + 16].copy_from_slice(&val.to_le_bytes());
+        cursor += 16;
+    };
+    for off in needed_offsets {
+        push_dyn(1, off); // DT_NEEDED
+    }
+    if let Some(off) = runpath_offset {
+        push_dyn(29, off); // DT_RUNPATH
+    }
+    push_dyn(5, strtab_vaddr); // DT_STRTAB
+    push_dyn(10, strtab.len() as u64); // DT_STRSZ
+    push_dyn(0, 0); // DT_NULL
+
+    buf[strtab_offset as usize..].copy_from_slice(&strtab);
+    buf
+}
+
+#[test]
+fn diagnose_renderer_cli_reports_affected_ok_and_missing_without_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let config = temp.path().join("config");
+    let opt = temp.path().join("opt");
+    fs::create_dir_all(&opt).unwrap();
+
+    fs::write(
+        opt.join("linux-wallpaperengine"),
+        synthetic_elf64(
+            &["liblinux-wallpaperengine-lib.so", "libc.so.6"],
+            Some("$ORIGIN"),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        opt.join("liblinux-wallpaperengine-lib.so"),
+        synthetic_elf64(&["libcef.so", "libc.so.6"], Some("$ORIGIN")),
+    )
+    .unwrap();
+    fs::write(opt.join("libcef.so"), b"fake").unwrap();
+
+    let wrapper = temp.path().join("wrapper-renderer");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/bash\ncd {}; exec ./linux-wallpaperengine \"$@\"\n",
+            opt.display()
+        ),
+    )
+    .unwrap();
+
+    let out = run(
+        &home,
+        &config,
+        &["--diagnose-renderer", wrapper.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{:?}", out);
+    let diag: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(diag["status"], "cef_link_order_affected");
+    assert_eq!(
+        diag["transitive_cef_via"],
+        "liblinux-wallpaperengine-lib.so"
+    );
+    assert!(
+        diag["guidance"]
+            .as_str()
+            .unwrap()
+            .contains("do not disable the browser sandbox")
+    );
+
+    let ok_bin = temp.path().join("fixed-renderer");
+    fs::write(
+        &ok_bin,
+        synthetic_elf64(&["libcef.so", "libc.so.6"], Some("$ORIGIN")),
+    )
+    .unwrap();
+    let out_ok = run(
+        &home,
+        &config,
+        &["--diagnose-renderer", ok_bin.to_str().unwrap()],
+    );
+    assert!(out_ok.status.success(), "{:?}", out_ok);
+    let diag_ok: Value = serde_json::from_slice(&out_ok.stdout).unwrap();
+    assert_eq!(diag_ok["status"], "ok");
+
+    let missing = temp.path().join("does-not-exist");
+    let out_missing = run(
+        &home,
+        &config,
+        &["--diagnose-renderer", missing.to_str().unwrap()],
+    );
+    assert!(out_missing.status.success(), "{:?}", out_missing);
+    let diag_missing: Value = serde_json::from_slice(&out_missing.stdout).unwrap();
+    assert_eq!(diag_missing["status"], "not_found");
+}

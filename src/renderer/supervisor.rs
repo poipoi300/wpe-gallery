@@ -12,12 +12,15 @@
 //! `--screenshot-delay` (at most 5) Wayland dispatch rounds, which only happen
 //! once the compositor answers the first frames. Measured under headless sway
 //! and nested niri, the file appears 150-180 ms after the first visible frame.
-use super::{SupervisorState, SupervisorStatus};
+use super::{
+    SupervisorState, SupervisorStatus,
+    compat::{self, RendererDiagnostic},
+};
 use crate::library::Config;
 use anyhow::{Context, Result, bail};
 use std::{
     fs, io,
-    os::unix::process::CommandExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
     time::{Duration, Instant},
@@ -37,7 +40,7 @@ enum Event {
 
 enum RendererExit {
     Current(ExitStatus),
-    BeforePresenting(ExitStatus),
+    BeforePresenting(String),
 }
 
 struct StatusReport {
@@ -58,6 +61,7 @@ struct Instance {
     request_id: Option<String>,
     presented: Config,
     fallbacks: Config,
+    has_web: bool,
     child: Child,
     ready: PathBuf,
     started: Instant,
@@ -67,11 +71,13 @@ struct Instance {
 
 impl Instance {
     /// Spawns `command`, which signals readiness by creating `ready`.
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         generation: u64,
         request_id: Option<String>,
         presented: Config,
         fallbacks: Config,
+        has_web: bool,
         mut command: Command,
         ready: PathBuf,
         on_promote: Option<PromoteHook>,
@@ -103,6 +109,7 @@ impl Instance {
             request_id,
             presented,
             fallbacks,
+            has_web,
             child,
             ready,
             started: Instant::now(),
@@ -119,18 +126,50 @@ impl Drop for Instance {
     }
 }
 
+fn before_presenting_message<D>(
+    status: ExitStatus,
+    has_web: bool,
+    kept_previous: bool,
+    diagnose: &mut D,
+) -> String
+where
+    D: FnMut() -> RendererDiagnostic,
+{
+    let is_sigtrap =
+        status.signal() == Some(libc::SIGTRAP) || status.code() == Some(128 + libc::SIGTRAP);
+    if has_web && is_sigtrap {
+        let diag = diagnose();
+        if diag.is_cef_link_order_affected() {
+            return diag.format_sigtrap_failure(kept_previous);
+        }
+    }
+    if kept_previous {
+        format!("Renderer exited before presenting ({status}); kept the previous wallpaper.")
+    } else {
+        format!("Renderer exited before presenting ({status}).")
+    }
+}
+
 /// Supervises renderers until a stop request or an unreplaced renderer exits.
 ///
 /// `take_request` claims any pending GUI apply correlation ID; `spawn` starts a
 /// verified renderer for the given generation; `wait` blocks for events, for at
 /// most the given timeout, and also returns early when a child exits; `report`
-/// publishes lifecycle transitions.
-fn run<T, S, W, R>(mut take_request: T, mut spawn: S, mut wait: W, mut report: R) -> Result<()>
+/// publishes lifecycle transitions; `diagnose` inspects renderer compatibility
+/// when a web wallpaper traps during startup.
+fn run<T, S, W, R, D>(
+    mut take_request: T,
+    mut spawn: S,
+    mut wait: W,
+    mut report: R,
+    mut diagnose: D,
+) -> Result<()>
 where
     T: FnMut() -> Option<String>,
     S: FnMut(u64, Option<String>) -> Result<Instance>,
     W: FnMut(Option<Duration>) -> Result<Vec<Event>>,
     R: FnMut(StatusReport),
+    D: FnMut() -> RendererDiagnostic,
 {
     let mut current: Option<Instance> = None;
     let mut generation: u64 = 1;
@@ -165,21 +204,21 @@ where
         // Settle first, so a replacement that is already presenting is kept
         // rather than discarded by a newer request.
         let reload = events.contains(&Event::Reload);
-        if let Some(exit) = settle(&mut current, &mut pending, &mut report)? {
+        if let Some(exit) = settle(&mut current, &mut pending, &mut report, &mut diagnose)? {
             if !reload {
                 return match exit {
                     RendererExit::Current(status) => finished(status),
-                    RendererExit::BeforePresenting(status) => {
-                        bail!("renderer exited before presenting: {status}")
-                    }
+                    RendererExit::BeforePresenting(message) => bail!("{message}"),
                 };
             }
-            let status = match exit {
-                RendererExit::Current(s) | RendererExit::BeforePresenting(s) => s,
-            };
-            eprintln!(
-                "wallpaperengine-start: renderer exited ({status}); starting the requested one"
-            );
+            match exit {
+                RendererExit::Current(status) => eprintln!(
+                    "wallpaperengine-start: renderer exited ({status}); starting the requested one"
+                ),
+                RendererExit::BeforePresenting(message) => {
+                    eprintln!("wallpaperengine-start: {message} Starting the requested one")
+                }
+            }
         }
         if reload {
             // A newer request supersedes a renderer still starting.
@@ -215,13 +254,15 @@ where
 
 /// Reaps exited renderers and promotes a ready replacement, killing the one
 /// it replaces. Returns the exit once no renderer is left.
-fn settle<R>(
+fn settle<R, D>(
     current: &mut Option<Instance>,
     pending: &mut Option<Instance>,
     report: &mut R,
+    diagnose: &mut D,
 ) -> Result<Option<RendererExit>>
 where
     R: FnMut(StatusReport),
+    D: FnMut() -> RendererDiagnostic,
 {
     if let Some(shown) = current.as_mut()
         && let Some(status) = shown.child.try_wait()?
@@ -250,30 +291,29 @@ where
     if let Some(status) = next.child.try_wait()? {
         let generation = next.generation;
         let request_id = next.request_id.clone();
+        let has_web = next.has_web;
         *pending = None;
         if current.is_none() {
+            let message = before_presenting_message(status, has_web, false, diagnose);
             report(StatusReport {
                 generation,
                 request_id,
                 state: SupervisorState::Failed,
                 presented: Config::default(),
                 fallbacks: Config::default(),
-                message: Some(format!("Renderer exited before presenting ({status}).")),
+                message: Some(message.clone()),
             });
-            return Ok(Some(RendererExit::BeforePresenting(status)));
+            return Ok(Some(RendererExit::BeforePresenting(message)));
         }
-        eprintln!(
-            "wallpaperengine-start: new renderer exited before presenting ({status}); keeping the current one"
-        );
+        let message = before_presenting_message(status, has_web, true, diagnose);
+        eprintln!("wallpaperengine-start: {message}");
         report(StatusReport {
             generation,
             request_id,
             state: SupervisorState::Failed,
             presented: Config::default(),
             fallbacks: Config::default(),
-            message: Some(format!(
-                "Renderer exited before presenting ({status}); kept the previous wallpaper."
-            )),
+            message: Some(message),
         });
         return Ok(None);
     }
@@ -388,12 +428,14 @@ fn spawn_renderer(dir: &Path, generation: u64, request_id: Option<String>) -> Re
         .args(["--screenshot-delay", "5"]);
     let presented = plan.selected.clone();
     let fallbacks = plan.fallbacks.clone();
+    let has_web = plan.has_web;
     let on_promote: PromoteHook = Box::new(move || plan.record_last_safe());
     Instance::spawn(
         generation,
         request_id,
         presented,
         fallbacks,
+        has_web,
         command,
         ready,
         Some(on_promote),
@@ -430,6 +472,7 @@ pub fn launch() -> Result<()> {
                 eprintln!("wallpaperengine-start: cannot write supervisor status: {e:#}");
             }
         },
+        compat::diagnose_default,
     );
     // Keep a failed status on disk so a waiting Apply call can read the error;
     // remove it on clean shutdown.
@@ -445,6 +488,36 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
+    fn ok_diagnostic() -> RendererDiagnostic {
+        RendererDiagnostic {
+            renderer_path: PathBuf::from("/fixture/linux-wallpaperengine"),
+            wrapper_script: None,
+            resolved_binary: Some(PathBuf::from("/fixture/linux-wallpaperengine")),
+            status: compat::CompatStatus::Ok,
+            direct_needed: vec!["libcef.so".into(), "libc.so.6".into()],
+            transitive_cef_via: None,
+            bundled_libcef: None,
+            upstream_issue: None,
+            summary: "ok".into(),
+            guidance: None,
+        }
+    }
+
+    fn affected_diagnostic() -> RendererDiagnostic {
+        RendererDiagnostic {
+            renderer_path: PathBuf::from("/fixture/linux-wallpaperengine"),
+            wrapper_script: None,
+            resolved_binary: Some(PathBuf::from("/fixture/linux-wallpaperengine")),
+            status: compat::CompatStatus::CefLinkOrderAffected,
+            direct_needed: vec!["liblinux-wallpaperengine-lib.so".into(), "libc.so.6".into()],
+            transitive_cef_via: Some("liblinux-wallpaperengine-lib.so".into()),
+            bundled_libcef: Some(PathBuf::from("/fixture/libcef.so")),
+            upstream_issue: Some(compat::UPSTREAM_ISSUE_URL.into()),
+            summary: "affected".into(),
+            guidance: Some(compat::safe_guidance_text().into()),
+        }
+    }
+
     /// A fake renderer: records its pid, becomes ready after `delay` seconds
     /// (or exits with `code` if given), then idles. `drawn-N` precedes the
     /// readiness file and `shown-N` follows it, so `shown-N` without `ready-N`
@@ -457,13 +530,30 @@ mod tests {
         code: Option<i32>,
         on_promote: Option<PromoteHook>,
     ) -> Result<Instance> {
+        fake_with_script(
+            dir,
+            generation,
+            request_id,
+            false,
+            match code {
+                Some(code) => format!("echo $$ > pid-{generation}; sleep {delay}; exit {code}"),
+                None => format!(
+                    "echo $$ > pid-{generation}; sleep {delay}; : > drawn-{generation}; : > \"$1\"; : > shown-{generation}; exec sleep 60"
+                ),
+            },
+            on_promote,
+        )
+    }
+
+    fn fake_with_script(
+        dir: &Path,
+        generation: u64,
+        request_id: Option<String>,
+        has_web: bool,
+        script: String,
+        on_promote: Option<PromoteHook>,
+    ) -> Result<Instance> {
         let ready = dir.join(format!("ready-{generation}"));
-        let script = match code {
-            Some(code) => format!("echo $$ > pid-{generation}; sleep {delay}; exit {code}"),
-            None => format!(
-                "echo $$ > pid-{generation}; sleep {delay}; : > drawn-{generation}; : > \"$1\"; : > shown-{generation}; exec sleep 60"
-            ),
-        };
         let mut command = Command::new("sh");
         command
             .current_dir(dir)
@@ -474,6 +564,7 @@ mod tests {
             request_id,
             Config::default(),
             Config::default(),
+            has_web,
             command,
             ready,
             on_promote,
@@ -559,6 +650,7 @@ mod tests {
                 }
             }),
             |_| {},
+            ok_diagnostic,
         )
         .unwrap();
         assert_eq!(spawned.get(), 2);
@@ -622,6 +714,7 @@ mod tests {
                     .borrow_mut()
                     .push((report.generation, report.request_id, report.state))
             },
+            ok_diagnostic,
         )
         .unwrap();
         assert_eq!(*recorded.borrow(), vec![1]);
@@ -661,6 +754,7 @@ mod tests {
             },
             poll(Vec::new),
             |_| {},
+            ok_diagnostic,
         )
         .unwrap_err();
         assert!(format!("{error}").contains("exit status: 7"), "{error}");
@@ -679,6 +773,7 @@ mod tests {
             |generation, request_id| fake(dir.path(), generation, request_id, "0", Some(0), None),
             poll(Vec::new),
             |report| reports.borrow_mut().push((report.request_id, report.state)),
+            ok_diagnostic,
         )
         .unwrap_err();
         assert!(format!("{error}").contains("before presenting"), "{error}");
@@ -704,11 +799,158 @@ mod tests {
                 false => vec![],
             }),
             |report| reports.borrow_mut().push((report.generation, report.state)),
+            ok_diagnostic,
         )
         .unwrap_err();
         assert!(format!("{error}").contains("reviewed-safe"));
         assert_eq!(reports.borrow().last(), Some(&(2, SupervisorState::Failed)));
         let p = pid(d, 1).unwrap();
         wait_for(|| !alive(p));
+    }
+
+    #[test]
+    fn enriches_sigtrap_failure_only_for_web_plan_on_affected_renderer() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let reports = RefCell::new(Vec::new());
+        let mut reloaded = false;
+        run(
+            || Some("req-web-trap".into()),
+            |generation, request_id| match generation {
+                1 => fake(d, 1, request_id, "0", None, None),
+                _ => fake_with_script(
+                    d,
+                    generation,
+                    request_id,
+                    true,
+                    format!("echo $$ > pid-{generation}; kill -TRAP $$"),
+                    None,
+                ),
+            },
+            poll(|| {
+                if !reloaded {
+                    reloaded = promoted(d, 1);
+                    return if reloaded {
+                        vec![Event::Reload]
+                    } else {
+                        vec![]
+                    };
+                }
+                if reports
+                    .borrow()
+                    .iter()
+                    .any(|(g, s, _)| *g == 2 && *s == SupervisorState::Failed)
+                {
+                    assert!(
+                        pid(d, 1).is_some_and(alive),
+                        "current renderer must stay alive"
+                    );
+                    vec![Event::Stop]
+                } else {
+                    vec![]
+                }
+            }),
+            |report| {
+                reports
+                    .borrow_mut()
+                    .push((report.generation, report.state, report.message))
+            },
+            affected_diagnostic,
+        )
+        .unwrap();
+
+        let failure_msg = reports
+            .borrow()
+            .iter()
+            .find(|(g, s, _)| *g == 2 && *s == SupervisorState::Failed)
+            .and_then(|(_, _, msg)| msg.clone())
+            .expect("missing SIGTRAP failure report");
+        assert!(failure_msg.contains("SIGTRAP"), "{failure_msg}");
+        assert!(failure_msg.contains("upstream #628"), "{failure_msg}");
+        assert!(
+            failure_msg.contains("do not disable the browser sandbox"),
+            "{failure_msg}"
+        );
+        assert!(
+            failure_msg.contains("kept the previous wallpaper"),
+            "{failure_msg}"
+        );
+        let p = pid(d, 1).unwrap();
+        wait_for(|| !alive(p));
+
+        // Non-web SIGTRAP must not falsely attribute the crash to CEF link order.
+        let non_web_err = run(
+            || None,
+            |generation, request_id| {
+                fake_with_script(
+                    d,
+                    generation,
+                    request_id,
+                    false,
+                    "kill -TRAP $$".into(),
+                    None,
+                )
+            },
+            poll(Vec::new),
+            |_| {},
+            affected_diagnostic,
+        )
+        .unwrap_err();
+        assert!(!format!("{non_web_err}").contains("upstream #628"));
+
+        // Initial web SIGTRAP (exit code 133 via wrapper) enriches without "kept the previous".
+        let initial_web_err = run(
+            || None,
+            |generation, request_id| {
+                fake_with_script(d, generation, request_id, true, "exit 133".into(), None)
+            },
+            poll(Vec::new),
+            |_| {},
+            affected_diagnostic,
+        )
+        .unwrap_err();
+        let initial_msg = format!("{initial_web_err}");
+        assert!(initial_msg.contains("upstream #628"), "{initial_msg}");
+        assert!(
+            initial_msg.contains("global loader overrides"),
+            "{initial_msg}"
+        );
+        assert!(
+            !initial_msg.contains("kept the previous wallpaper"),
+            "{initial_msg}"
+        );
+
+        // Web SIGTRAP on an unaffected (Ok) renderer stays generic.
+        let ok_renderer_err = run(
+            || None,
+            |generation, request_id| {
+                fake_with_script(
+                    d,
+                    generation,
+                    request_id,
+                    true,
+                    "kill -TRAP $$".into(),
+                    None,
+                )
+            },
+            poll(Vec::new),
+            |_| {},
+            ok_diagnostic,
+        )
+        .unwrap_err();
+        assert!(!format!("{ok_renderer_err}").contains("upstream #628"));
+
+        // Non-SIGTRAP failure on a web plan stays generic.
+        let exit1_err = run(
+            || None,
+            |generation, request_id| {
+                fake_with_script(d, generation, request_id, true, "exit 1".into(), None)
+            },
+            poll(Vec::new),
+            |_| {},
+            affected_diagnostic,
+        )
+        .unwrap_err();
+        assert!(!format!("{exit1_err}").contains("upstream #628"));
     }
 }

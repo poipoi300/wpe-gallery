@@ -1,4 +1,4 @@
-use super::{EDGE, MUTED, friendly_kind, muted, section};
+use super::{EDGE, MUTED, WARN_BG, WARN_EDGE, WARN_FG, friendly_kind, muted, section};
 use crate::{Gallery, media, preferences::ThumbnailSize, surface};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -292,6 +292,7 @@ impl Gallery {
             .map(|f| f.image.clone());
         let allowed = self.safety[self.selected].allowed;
         let unsupported = item.unsupported.as_deref();
+        let renderer_warning = self.renderer_warning_for(item);
         let applicable = allowed && unsupported.is_none();
         let item_id = item.id.clone();
         let collections_unavailable = self.collections_error.is_some();
@@ -433,6 +434,50 @@ impl Gallery {
                     .px_5()
                     .pb_5()
                     .gap_4()
+                    .when_some(renderer_warning, |s, _diag| {
+                        s.child(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_1p5()
+                                .p_3()
+                                .rounded(px(7.))
+                                .bg(rgb(WARN_BG))
+                                .border_1()
+                                .border_color(rgb(WARN_EDGE))
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .items_start()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(IconName::TriangleAlert)
+                                                .small()
+                                                .flex_shrink_0()
+                                                .mt(px(2.))
+                                                .text_color(rgb(WARN_FG)),
+                                        )
+                                        .child(
+                                            div().min_w_0().flex_1().child(
+                                                Label::new("Web wallpaper startup issue")
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(rgb(WARN_FG)),
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    Label::new(
+                                        "This renderer build can crash starting web wallpapers \
+                                         (upstream #628). Wait for an upstream fix; do not disable \
+                                         the browser sandbox or set global loader overrides. Open \
+                                         Renderer warning for details.",
+                                    )
+                                    .text_xs()
+                                    .text_color(rgb(WARN_FG)),
+                                ),
+                        )
+                    })
                     .child(Divider::horizontal())
                     .child(fields)
                     .child(Divider::horizontal())

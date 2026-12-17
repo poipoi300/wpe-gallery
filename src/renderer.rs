@@ -11,6 +11,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+pub mod compat;
 #[cfg(target_os = "linux")]
 mod supervisor;
 
@@ -516,6 +517,8 @@ pub(crate) struct LaunchPlan {
     pub args: Vec<String>,
     pub selected: Config,
     pub fallbacks: Config,
+    #[cfg(target_os = "linux")]
+    pub has_web: bool,
     previous: Config,
     outputs: Vec<Output>,
 }
@@ -574,7 +577,7 @@ pub(crate) fn plan() -> Result<LaunchPlan> {
         "WPE_FPS must be 1..1000"
     );
     let mut args = vec![
-        "/usr/bin/linux-wallpaperengine".into(),
+        compat::DEFAULT_RENDERER_PATH.into(),
         "--silent".into(),
         "--fps".into(),
         fps,
@@ -584,6 +587,10 @@ pub(crate) fn plan() -> Result<LaunchPlan> {
         "--scaling".into(),
         "fill".into(),
     ];
+    #[cfg(target_os = "linux")]
+    let has_web = paths
+        .values()
+        .any(|path| library::runnable_kind(path).is_ok_and(|kind| kind == "web"));
     for (output, path) in paths {
         args.extend([
             "--screen-root".into(),
@@ -598,6 +605,8 @@ pub(crate) fn plan() -> Result<LaunchPlan> {
         args,
         selected,
         fallbacks,
+        #[cfg(target_os = "linux")]
+        has_web,
         previous,
         outputs,
     })

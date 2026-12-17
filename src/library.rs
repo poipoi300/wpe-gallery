@@ -260,13 +260,19 @@ pub fn unsupported_reason(v: &serde_json::Value) -> Option<String> {
     None
 }
 /// Rejects items whose `project.json` cannot be run by `linux-wallpaperengine`
-/// (such as Wallpaper Engine presets without a `type` or `file`).
-pub fn check_runnable(path: &Path) -> Result<()> {
+/// (such as Wallpaper Engine presets without a `type` or `file`), returning the
+/// lowercase wallpaper type (for example `"scene"`, `"video"`, or `"web"`).
+pub fn runnable_kind(path: &Path) -> Result<String> {
     let v = read_project_json(path)?;
     if let Some(reason) = unsupported_reason(&v) {
         anyhow::bail!("{reason}");
     }
-    Ok(())
+    Ok(v["type"].as_str().unwrap_or_default().to_ascii_lowercase())
+}
+/// Rejects items whose `project.json` cannot be run by `linux-wallpaperengine`
+/// (such as Wallpaper Engine presets without a `type` or `file`).
+pub fn check_runnable(path: &Path) -> Result<()> {
+    runnable_kind(path).map(|_| ())
 }
 fn canonical_content_rating(raw: Option<&str>) -> Option<String> {
     let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;

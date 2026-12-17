@@ -1,4 +1,4 @@
-use super::{EDGE, MUTED, WARN_BG, WARN_EDGE, WARN_FG, friendly_kind, muted, section};
+use super::{EDGE, INK, MUTED, WARN_BG, WARN_EDGE, WARN_FG, friendly_kind, muted, section};
 use crate::{Gallery, browse};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -470,10 +470,13 @@ impl Gallery {
         let focus = self.focus.clone();
         let skipped_count = self.skipped.len();
         let has_coll_err = self.collections_error.is_some();
-        let label = match (skipped_count, has_coll_err) {
-            (0, true) => "Collections error".to_owned(),
-            (n, false) => format!("{n} skipped"),
-            (n, true) => format!("{} warnings", n + 1),
+        let has_renderer_warn = self.has_renderer_web_warning();
+        let extra = usize::from(has_coll_err) + usize::from(has_renderer_warn);
+        let label = match (skipped_count, has_coll_err, has_renderer_warn) {
+            (0, true, false) => "Collections error".to_owned(),
+            (0, false, true) => "Renderer warning".to_owned(),
+            (n, false, false) => format!("{n} skipped"),
+            (n, _, _) => format!("{} warnings", n + extra),
         };
         Popover::new("gallery-diagnostics")
             .on_open_change(move |open, window, _| {
@@ -481,7 +484,7 @@ impl Gallery {
                     focus.focus(window);
                 }
             })
-            .anchor(Corner::TopLeft)
+            .anchor(Corner::TopRight)
             .trigger(
                 Button::new("diagnostics-trigger")
                     .small()
@@ -519,6 +522,83 @@ impl Gallery {
                             .child(
                                 muted("Writes are disabled until the file is fixed and refreshed.")
                                     .text_xs(),
+                            ),
+                    );
+                }
+
+                if let Some(diag) = gallery
+                    .has_renderer_web_warning()
+                    .then(|| gallery.renderer_web_diagnostic())
+                    .flatten()
+                {
+                    let binary_note = diag
+                        .resolved_binary
+                        .as_ref()
+                        .map(|p| p.display().to_string());
+                    body = body.child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(section("RENDERER"))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .p_3()
+                                    .rounded(px(7.))
+                                    .bg(rgb(WARN_BG))
+                                    .border_1()
+                                    .border_color(rgb(WARN_EDGE))
+                                    .child(
+                                        h_flex()
+                                            .min_w_0()
+                                            .items_start()
+                                            .gap_2()
+                                            .child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .small()
+                                                    .flex_shrink_0()
+                                                    .mt(px(1.))
+                                                    .text_color(rgb(WARN_FG)),
+                                            )
+                                            .child(
+                                                div().min_w_0().flex_1().child(
+                                                    Label::new("Web wallpaper startup issue")
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(rgb(WARN_FG)),
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        Label::new(diag.summary.clone())
+                                            .text_xs()
+                                            .text_color(rgb(WARN_FG)),
+                                    )
+                                    .when_some(binary_note, |card, path| {
+                                        card.child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(px(5.))
+                                                .bg(rgb(0x1e2020))
+                                                .child(
+                                                    Label::new(path)
+                                                        .font_family("monospace")
+                                                        .text_xs()
+                                                        .text_color(rgb(INK)),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        Label::new(diag.guidance_text().to_owned())
+                                            .text_xs()
+                                            .text_color(rgb(WARN_FG)),
+                                    ),
                             ),
                     );
                 }

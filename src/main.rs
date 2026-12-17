@@ -29,6 +29,7 @@ use verification::Verification;
 type ScanFn = dyn Fn(&AtomicBool) -> (Vec<library::Wallpaper>, Vec<library::Skipped>) + Send + Sync;
 type VerifyFn =
     dyn Fn(Vec<(String, PathBuf)>, futures::channel::mpsc::UnboundedSender<Update>) + Send + Sync;
+type RendererProbeFn = dyn Fn() -> renderer::compat::RendererDiagnostic + Send + Sync;
 
 #[derive(Clone)]
 struct GalleryEnv {
@@ -37,6 +38,7 @@ struct GalleryEnv {
     assignments_path: PathBuf,
     scanner: Arc<ScanFn>,
     verifier: Arc<VerifyFn>,
+    renderer_probe: Arc<RendererProbeFn>,
 }
 
 impl GalleryEnv {
@@ -47,6 +49,7 @@ impl GalleryEnv {
             assignments_path: library::config_path(),
             scanner: Arc::new(library::scan_with_cancel),
             verifier: Arc::new(verify_all),
+            renderer_probe: Arc::new(renderer::compat::diagnose_default),
         }
     }
 }
@@ -110,6 +113,8 @@ struct Gallery {
     safety_task: Option<Task<()>>,
     recheck_tasks: HashMap<String, Task<()>>,
     verification: Verification,
+    renderer_compat: Option<renderer::compat::RendererDiagnostic>,
+    renderer_probe_task: Option<Task<()>>,
     #[cfg(test)]
     renders: usize,
 }
@@ -303,10 +308,13 @@ impl Gallery {
                 completed: 0,
                 total: count,
             },
+            renderer_compat: None,
+            renderer_probe_task: None,
             #[cfg(test)]
             renders: 0,
         };
         gallery.recompute_browse_metadata();
+        gallery.probe_renderer_compat(cx);
         gallery
     }
 
@@ -377,8 +385,43 @@ impl Gallery {
             .then_some(self.selected)
     }
 
+    fn probe_renderer_compat(&mut self, cx: &mut Context<Self>) {
+        let probe = self.env.renderer_probe.clone();
+        let job = cx.background_executor().spawn(async move { probe() });
+        self.renderer_probe_task = Some(cx.spawn(async move |this, cx| {
+            let diagnostic = job.await;
+            _ = this.update(cx, |this, cx| {
+                this.renderer_compat = Some(diagnostic);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn renderer_web_diagnostic(&self) -> Option<&renderer::compat::RendererDiagnostic> {
+        self.renderer_compat
+            .as_ref()
+            .filter(|diag| diag.is_cef_link_order_affected())
+    }
+
+    fn has_renderer_web_warning(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| self.renderer_warning_for(item).is_some())
+    }
+
+    fn renderer_warning_for(
+        &self,
+        item: &library::Wallpaper,
+    ) -> Option<&renderer::compat::RendererDiagnostic> {
+        (item.kind.eq_ignore_ascii_case("web") && item.unsupported.is_none())
+            .then(|| self.renderer_web_diagnostic())
+            .flatten()
+    }
+
     fn has_diagnostics(&self) -> bool {
-        !self.skipped.is_empty() || self.collections_error.is_some()
+        !self.skipped.is_empty()
+            || self.collections_error.is_some()
+            || self.has_renderer_web_warning()
     }
 
     fn reconcile_scope(&mut self) {
@@ -742,6 +785,7 @@ impl Gallery {
             .and_then(|id| self.items.iter().position(|i| i.id == id))
             .unwrap_or(0);
         self.scroll_selection = true;
+        self.probe_renderer_compat(cx);
         self.refresh_safety(cx);
     }
 
@@ -1138,6 +1182,14 @@ fn main() -> anyhow::Result<()> {
         println!("{}", serde_json::to_string(&renderer::arguments()?)?);
         return Ok(());
     }
+    if args.get(1).is_some_and(|a| a == "--diagnose-renderer") {
+        let diag = match args.get(2) {
+            Some(path) => renderer::compat::diagnose_renderer(std::path::Path::new(path)),
+            None => renderer::compat::diagnose_default(),
+        };
+        println!("{}", serde_json::to_string_pretty(&diag)?);
+        return Ok(());
+    }
     let (items, warnings) = library::scan();
     let outputs = backend::outputs();
     if args.iter().any(|a| a == "--scan") {
@@ -1216,7 +1268,7 @@ mod tests {
     // shadow the built-in attribute `#[gpui::test]` expands to.
     use super::{
         Arc, AtomicBool, Gallery, GalleryEnv, PathBuf, Root, Update, Verification,
-        bind_gallery_keys, browse, collections, library, media, safety, ui,
+        bind_gallery_keys, browse, collections, library, media, renderer, safety, ui,
     };
     use gpui::{AppContext, Entity, TestAppContext, VisualTestContext, WindowHandle};
     use std::{cell::Cell, fs, rc::Rc};
@@ -1267,6 +1319,36 @@ mod tests {
         }
     }
 
+    fn ok_renderer_diag() -> renderer::compat::RendererDiagnostic {
+        renderer::compat::RendererDiagnostic {
+            renderer_path: PathBuf::from("/fixture/linux-wallpaperengine"),
+            wrapper_script: None,
+            resolved_binary: Some(PathBuf::from("/fixture/linux-wallpaperengine")),
+            status: renderer::compat::CompatStatus::Ok,
+            direct_needed: vec!["libcef.so".into(), "libc.so.6".into()],
+            transitive_cef_via: None,
+            bundled_libcef: None,
+            upstream_issue: None,
+            summary: "ok".into(),
+            guidance: None,
+        }
+    }
+
+    fn affected_renderer_diag() -> renderer::compat::RendererDiagnostic {
+        renderer::compat::RendererDiagnostic {
+            renderer_path: PathBuf::from("/fixture/linux-wallpaperengine"),
+            wrapper_script: None,
+            resolved_binary: Some(PathBuf::from("/fixture/linux-wallpaperengine")),
+            status: renderer::compat::CompatStatus::CefLinkOrderAffected,
+            direct_needed: vec!["liblinux-wallpaperengine-lib.so".into(), "libc.so.6".into()],
+            transitive_cef_via: Some("liblinux-wallpaperengine-lib.so".into()),
+            bundled_libcef: Some(PathBuf::from("/fixture/libcef.so")),
+            upstream_issue: Some(renderer::compat::UPSTREAM_ISSUE_URL.into()),
+            summary: "Renderer directly links libc before transitive libcef.so.".into(),
+            guidance: Some(renderer::compat::safe_guidance_text().into()),
+        }
+    }
+
     fn test_env(dir: &std::path::Path) -> GalleryEnv {
         GalleryEnv {
             collections_path: dir.join("collections.json"),
@@ -1280,6 +1362,7 @@ mod tests {
                 }
                 let _ = sender.unbounded_send(Update::Complete);
             }),
+            renderer_probe: Arc::new(ok_renderer_diag),
         }
     }
 
@@ -1920,6 +2003,84 @@ mod tests {
         gallery2.read_with(cx, |g, _| {
             assert!(g.collections.is_favourite("1001"));
             assert!(g.collections.in_collection("Calm", "1001"));
+        });
+    }
+
+    #[gpui::test]
+    fn renderer_cef_warning_targets_web_wallpapers_and_reprobes_on_refresh(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let affected = Arc::new(AtomicBool::new(true));
+        let probe_flag = affected.clone();
+        let mut env = test_env(tmp.path());
+        env.renderer_probe = Arc::new(move || {
+            if probe_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                affected_renderer_diag()
+            } else {
+                ok_renderer_diag()
+            }
+        });
+        let mut unsupported_web =
+            wallpaper_with("1002", "Broken Web", "web", &[], "", Some("Everyone"));
+        unsupported_web.unsupported = Some("Missing main wallpaper file in project.json.".into());
+        let scene_and_unsupported_web = vec![
+            wallpaper_with("1001", "Calm Scene", "scene", &[], "", Some("Everyone")),
+            unsupported_web,
+        ];
+        env.scanner = Arc::new(|_| {
+            (
+                vec![
+                    wallpaper_with("1001", "Calm Scene", "scene", &[], "", Some("Everyone")),
+                    wallpaper_with("2002", "DVD Web", "web", &[], "", Some("Everyone")),
+                ],
+                Vec::new(),
+            )
+        });
+
+        // Scene + unsupported-web library stays quiet in header diagnostics even when renderer is affected.
+        let (window, gallery) = open_gallery(
+            cx,
+            scene_and_unsupported_web,
+            Vec::new(),
+            Some(0),
+            env.clone(),
+        );
+        mark_all_safe(cx, window, &gallery, 2);
+        gallery.read_with(cx, |g, _| {
+            assert!(g.renderer_web_diagnostic().is_some());
+            assert!(!g.has_renderer_web_warning());
+            assert!(!g.has_diagnostics());
+            assert!(g.renderer_warning_for(&g.items[0]).is_none());
+            assert!(g.renderer_warning_for(&g.items[1]).is_none());
+        });
+
+        // Refresh brings in a web wallpaper -> header diagnostic activates and inspector warns on web only.
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| g.refresh_library(cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        gallery.read_with(cx, |g, _| {
+            assert!(g.has_renderer_web_warning());
+            assert!(g.has_diagnostics());
+            assert!(g.renderer_warning_for(&g.items[0]).is_none());
+            assert!(g.renderer_warning_for(&g.items[1]).is_some());
+        });
+
+        // After renderer upgrade (probe now Ok), refreshing clears the warning without relaunch.
+        affected.store(false, std::sync::atomic::Ordering::Relaxed);
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| g.refresh_library(cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        gallery.read_with(cx, |g, _| {
+            assert!(!g.has_renderer_web_warning());
+            assert!(!g.has_diagnostics());
+            assert!(g.renderer_warning_for(&g.items[1]).is_none());
         });
     }
 }
