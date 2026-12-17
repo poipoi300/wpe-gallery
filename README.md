@@ -365,6 +365,8 @@ verified launcher reads them on the next Apply or renderer start.
 | Frame limit | `--fps`. A saved limit of 1–1000 overrides `WPE_FPS`. Leave it blank to inherit `WPE_FPS`, or 30 when unset. |
 | Video decoding | `--hwdec`. Automatic leaves the renderer default (`auto`). NVIDIA uses `nvdec-copy` and Software uses `no`. It affects video wallpapers only. |
 | Scene particles | `--disable-particles` skips particles in scene wallpapers. |
+| Pointer interaction | Off passes `--disable-mouse`: wallpapers get no pointer movement or clicks, and effects that follow the pointer settle in a corner. Off also passes `--disable-parallax`, because the renderer would otherwise shift scenes with camera parallax toward that corner, so it needs a renderer with both options. While it is on, a wallpaper only sees the pointer over uncovered desktop. |
+| Parallax | Off passes `--disable-parallax`, which stops camera parallax even in scenes that turn it on. It stays off while pointer interaction is off. |
 | Fullscreen apps | `--no-fullscreen-pause` keeps playback running. The default pauses for active fullscreen apps when the compositor supports fullscreen detection and excludes the gallery. A pause stops the renderer on all displays. |
 | Ignore fullscreen apps | One `--fullscreen-pause-ignore-appid` per entry, up to 16. The renderer ignores a fullscreen window whose app ID contains an entry, ignoring case. Entries are 2–64 ASCII characters without spaces or commas and cannot start with `-`. The gallery is always ignored. Unused while fullscreen apps keep playing. |
 | Scene and video volume | Zero uses `--silent`. A nonzero percent maps to the renderer's `--volume` scale. Renderer automute still applies, and audio from the old and new renderer can overlap during a swap. Web wallpaper volume is outside this control. Video mute needs a renderer with the [video mute fix](https://github.com/Almamu/linux-wallpaperengine/commit/ab76bc0264bbce961bc208d74b0921d319a80782). |
@@ -381,7 +383,10 @@ checks again before starting a renderer with saved overrides and logs each
 unsupported override it falls back from. An unreadable or incompatible playback
 file also uses the defaults and is preserved for repair. Settings are saved as
 version 2; version 1 files are read and upgraded on the next save, and older
-galleries leave a version 2 file untouched. The argument preview prints proposed
+galleries leave a version 2 file untouched. Pointer interaction and Parallax
+are saved only when off. A launcher from before these options reads such a file
+as unsupported and uses all defaults, so restart the wallpaper service after
+upgrading before turning them off. The argument preview prints proposed
 flags without invoking the renderer.
 
 The installed renderer has no control channel for live pause, resume or stop,

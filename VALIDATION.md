@@ -343,6 +343,69 @@ settings.
   only; a PulseAudio daemon, which is not installed; and a mute caused by a
   fullscreen window.
 
+## Issue #6 pointer interaction and parallax
+
+- Sandbox: the same bubblewrap setup and private PipeWire as the live audio
+  run, with private headless Sway at 640×480 on Radeon `renderD129`. The
+  audit found no process using a runtime directory, home, D-Bus or socket
+  outside the run directory, no `DISPLAY` and no network sockets.
+- linux-wallpaperengine `r643.a0ddce58-2` ran directly with `--silent
+  --no-audio-processing --fps 30` and `WAYLAND_DEBUG=client`. A wlr virtual
+  pointer moved to (100, 100) and then (540, 380), with a capture 4 s after
+  each move. Each move is a 1 px nudge and then the point, because the
+  renderer only reads the pointer position from motion events, not from
+  `wl_pointer.enter`.
+  - A full-screen layer coloured by `g_PointerPosition`: with the pointer on,
+    the centre pixel was (40, 53, 76) and then (215, 202, 76), matching the
+    two positions, and the wallpaper surface got `wl_pointer.enter` and
+    three `motion` events. With `--disable-mouse` it stayed (0, 255, 76),
+    the corner value, and no pointer events arrived.
+  - A 240×160 tile with `parallaxDepth` 0.5, in a scene with camera
+    parallax at amount 1 and delay 100. A text layer's script logged
+    `input.cursorScreenPosition` whenever it changed.
+
+    | Flags | Tile left, top at each position | Script cursor, in order |
+    | --- | --- | --- |
+    | none | (196, 158), then (200, 162) | 0.0, 0.0; 0.5, 0.5; 0.2, 0.8; 0.8, 0.2 |
+    | `--disable-parallax` | (200, 160) both | same as above |
+    | `--disable-mouse` | (188, 170), then (182, 174) | 0.0, 0.0 only |
+    | `--disable-mouse --disable-parallax` | (200, 160) both | 0.0, 0.0 only |
+
+    With the pointer off, parallax still ran and moved the tile toward a
+    corner, so pointer Off also passes `--disable-parallax`.
+- The renderer found no system font in this setup, so the text layer ships
+  its own.
+- Unit tests cover:
+  - help detection;
+  - the flags for each combination;
+  - renderers with only one of the two options, where pointer Off is
+    reported unavailable rather than leaving parallax to drift;
+  - a default save that omits both keys, so an older launcher still reads it.
+
+  A launcher test checks that `--renderer-args` passes both flags for a saved
+  pointer Off. A GPUI test checks that Parallax cannot be changed while
+  pointer interaction is off, whether it is turned off in the dialog or
+  saved off, and can be once it is on.
+
+  Each of these mutations made a test fail:
+  - the coupling removed;
+  - pointer Off allowed with `--disable-mouse` alone;
+  - the new keys always written;
+  - the launcher passing only the saved Parallax choice;
+  - the Parallax row left enabled.
+- Older launchers: an Opus adversary built the launcher from the base
+  commit. With a playback file holding fps 60, volume 40 and no new keys, it
+  passed `--volume 51 --fps 60`. Adding `"disable_mouse": true` made it
+  report an unknown field and use all defaults (`--silent --fps 240` from
+  `WPE_FPS`). The README notes this for upgrades.
+- GUI captures from the sandbox at 1280×800 show both rows with pointer
+  interaction saved Off, and Parallax disabled with Off shown. At 820×560
+  Pointer interaction is in view and Parallax is below it in the scrolling
+  options.
+- Not validated: web wallpapers, because CEF does not start with this
+  renderer (#9); X11, where the renderer reads the pointer differently; and
+  a renderer with only one of the two options.
+
 ## Issue #4 playlists and schedules
 
 - Fake clocks and seeded shuffle cover ordered and randomized cycles, configured
