@@ -133,6 +133,165 @@ fn open_contained_components(root: &Path, parts: &[String]) -> Result<fs::File> 
     Ok(file)
 }
 
+/// The SceneScript cursor events Wallpaper Engine documents.
+pub const CURSOR_EVENTS: &[&str] = &[
+    "cursorDown",
+    "cursorUp",
+    "cursorClick",
+    "cursorMove",
+    "cursorEnter",
+    "cursorLeave",
+];
+
+/// What a wallpaper's local files say about how it renders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Probe {
+    pub resolution: Resolution,
+    pub pointer: Pointer,
+}
+
+/// How a scene's scripts use the pointer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pointer {
+    /// A script exports a cursor event handler.
+    pub handlers: bool,
+    /// A script reads `input.cursorLeftDown`, the button state.
+    pub button: bool,
+}
+
+/// Probes local files only, reading a scene's `scene.json` once.
+pub fn probe(root: &Path, kind: &str, entry_file: Option<&str>) -> Probe {
+    if !kind.eq_ignore_ascii_case("scene") {
+        return Probe {
+            resolution: probe_resolution(root, kind, entry_file),
+            pointer: Pointer::default(),
+        };
+    }
+    let scene = read_scene_json(root, entry_file);
+    Probe {
+        resolution: scene
+            .as_deref()
+            .and_then(|scene| parse_scene_json_resolution(scene).ok())
+            .unwrap_or(Resolution::Unknown),
+        pointer: scene.as_deref().map(scene_pointer).unwrap_or_default(),
+    }
+}
+
+/// How the scene's `script` values use the pointer, ignoring their comments
+/// and string literals.
+pub fn scene_pointer(raw: &[u8]) -> Pointer {
+    let mut pointer = Pointer::default();
+    // Most scenes never mention the cursor; skip parsing them again.
+    if !raw.windows(6).any(|window| window == b"cursor") {
+        return pointer;
+    }
+    let bytes = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return pointer;
+    };
+    let mut values = vec![&doc];
+    while let Some(value) = values.pop() {
+        match value {
+            serde_json::Value::Object(fields) => {
+                for (key, value) in fields {
+                    if key.eq_ignore_ascii_case("script")
+                        && let Some(source) = value.as_str()
+                    {
+                        let code = code_only(source);
+                        pointer.handlers |= exports_cursor_handler(&code);
+                        pointer.button |= reads_cursor_button(&code);
+                    }
+                    values.push(value);
+                }
+            }
+            serde_json::Value::Array(items) => values.extend(items),
+            _ => {}
+        }
+    }
+    pointer
+}
+
+/// `source` with comments and string literals blanked, keeping line breaks.
+/// Template literals are blanked whole, `${…}` included. Regex literals are
+/// read as code.
+fn code_only(source: &str) -> String {
+    let mut code = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'/') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        code.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut star = false;
+                for c in chars.by_ref() {
+                    if star && c == '/' {
+                        break;
+                    }
+                    star = c == '*';
+                }
+                code.push(' ');
+            }
+            '\'' | '"' | '`' => {
+                while let Some(next) = chars.next() {
+                    if next == '\\' {
+                        chars.next();
+                    } else if next == c {
+                        break;
+                    } else if next == '\n' && c != '`' {
+                        // Only template literals span lines, so a stray
+                        // quote, as in a regex, spoils one line at most.
+                        code.push('\n');
+                        break;
+                    }
+                }
+                code.push(' ');
+            }
+            _ => code.push(c),
+        }
+    }
+    code
+}
+
+fn joins_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// `text` without a trailing whole `word`.
+fn strip_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let rest = text.strip_suffix(word)?;
+    (!rest.chars().next_back().is_some_and(joins_word)).then_some(rest)
+}
+
+/// Matches `export function <event>(` with any whitespace between tokens.
+fn exports_cursor_handler(code: &str) -> bool {
+    CURSOR_EVENTS.iter().any(|event| {
+        code.match_indices(event).any(|(at, _)| {
+            let before = &code[..at];
+            code[at + event.len()..].trim_start().starts_with('(')
+                && before.ends_with(char::is_whitespace)
+                && strip_word(before.trim_end(), "function")
+                    .filter(|rest| rest.ends_with(char::is_whitespace))
+                    .and_then(|rest| strip_word(rest.trim_end(), "export"))
+                    .is_some()
+        })
+    })
+}
+
+/// Matches a `.cursorLeftDown` property read.
+fn reads_cursor_button(code: &str) -> bool {
+    const BUTTON: &str = "cursorLeftDown";
+    code.match_indices(BUTTON).any(|(at, _)| {
+        !code[at + BUTTON.len()..].starts_with(joins_word) && code[..at].trim_end().ends_with('.')
+    })
+}
+
 /// Probes wallpaper resolution from local files only. Any failure returns `Resolution::Unknown`.
 pub fn probe_resolution(root: &Path, kind: &str, entry_file: Option<&str>) -> Resolution {
     match kind.to_ascii_lowercase().as_str() {
@@ -144,6 +303,15 @@ pub fn probe_resolution(root: &Path, kind: &str, entry_file: Option<&str>) -> Re
 }
 
 fn probe_scene_resolution(root: &Path, entry_file: Option<&str>) -> Result<Resolution> {
+    match read_scene_json(root, entry_file) {
+        Some(scene) => parse_scene_json_resolution(&scene),
+        None => Ok(Resolution::Unknown),
+    }
+}
+
+/// The scene's `scene.json`, from the declared package, `scene.pkg` or the
+/// declared file, in that order.
+fn read_scene_json(root: &Path, entry_file: Option<&str>) -> Option<Vec<u8>> {
     let entry_trimmed = entry_file.map(str::trim).filter(|s| !s.is_empty());
     let is_pkg_entry = entry_trimmed.is_some_and(|f| f.to_ascii_lowercase().ends_with(".pkg"));
     let pkg_target = match entry_trimmed {
@@ -157,24 +325,23 @@ fn probe_scene_resolution(root: &Path, entry_file: Option<&str>) -> Result<Resol
         && let Ok(mut pkg) = open_contained_file(root, pkg_name)
         && let Ok(bytes) = read_pkgv_entry(&mut pkg, pkg_target)
     {
-        return parse_scene_json_resolution(&bytes);
+        return Some(bytes);
     }
 
     if let Ok(mut pkg) = open_contained_file(root, "scene.pkg")
         && let Ok(bytes) = read_pkgv_entry(&mut pkg, pkg_target)
     {
-        return parse_scene_json_resolution(&bytes);
+        return Some(bytes);
     }
 
     if let Some(file_name) = entry_trimmed
         && !is_pkg_entry
         && let Ok(file) = open_contained_file(root, file_name)
     {
-        let bytes = read_bounded(file, MAX_SCENE_JSON_BYTES)?;
-        return parse_scene_json_resolution(&bytes);
+        return read_bounded(file, MAX_SCENE_JSON_BYTES).ok();
     }
 
-    Ok(Resolution::Unknown)
+    None
 }
 
 fn read_bounded(file: fs::File, max_bytes: u64) -> Result<Vec<u8>> {
@@ -846,6 +1013,158 @@ mod tests {
         assert_eq!(
             probe_resolution(&item, "scene", Some("scene.json")),
             Resolution::Unknown
+        );
+    }
+
+    fn scene_with_script(source: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "general": {"orthogonalprojection": {"width": 1920, "height": 1080}},
+            "objects": [{"name": "tile", "alpha": {"script": source, "value": 1.0}}],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn scenes_exporting_cursor_handlers_are_detected() {
+        let handlers = |source: &str| scene_pointer(&scene_with_script(source)).handlers;
+        for source in [
+            "export function cursorDown(event) { }",
+            "export function cursorUp(event) { }",
+            "export function cursorClick() { }",
+            "export function cursorMove(e) { }",
+            "export function cursorEnter() { }",
+            "export function cursorLeave() { }",
+            "'use strict';\nexport  function\n\tcursorClick (event) { }",
+            "export function update(value) { return value; }\nexport function cursorMove() {}",
+            // Escapes and comment-like text inside strings hide nothing.
+            "let a = 'it\\'s // not a comment'; export function cursorUp() {}",
+            "let a = \"/*\"; export function cursorUp() {}",
+        ] {
+            assert!(handlers(source), "{source}");
+        }
+        for source in [
+            "export function update(value) { return input.cursorLeftDown ? 1 : 0; }",
+            "// export function cursorDown(e) {}",
+            "/* export function cursorClick() {}\n */ export function update() {}",
+            "let help = 'export function cursorMove(';",
+            "let help = \"export function cursorMove(\";",
+            "let help = `export function cursorMove(`;",
+            // A quote in a regex spoils one line, not the comments after it.
+            "text = text.replace(/'/g, '');\n/* it's old: export function cursorDown(e) {} */",
+            "export function cursorUpdate() { }",
+            "export function cursorMoved() { }",
+            "function cursorDown() { }",
+            "export function mycursorDown() { }",
+            "notexport function cursorDown() { }",
+            "export const cursorDown = 1;",
+            "export function CursorDown() { }",
+        ] {
+            assert!(!handlers(source), "{source}");
+        }
+        // Only script text counts, and broken JSON is no evidence.
+        let named = br#"{"objects":[{"name":"export function cursorDown() {}"}]}"#;
+        assert_eq!(scene_pointer(named), Pointer::default());
+        assert_eq!(
+            scene_pointer(b"{\"script\": \"export function cursorDown("),
+            Pointer::default()
+        );
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend(scene_with_script("export function cursorDown() {}"));
+        assert!(scene_pointer(&bom).handlers);
+    }
+
+    #[test]
+    fn scenes_reading_the_button_state_are_detected() {
+        for (source, button) in [
+            (
+                "export function update(v) { return input.cursorLeftDown ? 1 : v; }",
+                true,
+            ),
+            (
+                "export function update(v) {\n if (input .\n cursorLeftDown) {} }",
+                true,
+            ),
+            (
+                "export function update(v) { return input.cursorLeftDownTime; }",
+                false,
+            ),
+            (
+                "// input.cursorLeftDown\nexport function update(v) { return v; }",
+                false,
+            ),
+            (
+                "export function update(v) { return 'cursorLeftDown'; }",
+                false,
+            ),
+            ("export function cursorDown() {}", false),
+            (
+                "t = t.replace(/'/g, '');\n// don't: if (input.cursorLeftDown) {}",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                scene_pointer(&scene_with_script(source)),
+                Pointer {
+                    handlers: source.contains("function cursorDown"),
+                    button,
+                },
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_reads_pointer_scripts_from_loose_and_packed_scenes() {
+        let script = "export function cursorClick() { }";
+        let d = tempfile::tempdir().unwrap();
+        let loose = d.path().join("loose");
+        fs::create_dir(&loose).unwrap();
+        fs::write(loose.join("scene.json"), scene_with_script(script)).unwrap();
+        let packed = d.path().join("packed");
+        fs::create_dir(&packed).unwrap();
+        fs::write(
+            packed.join("scene.pkg"),
+            build_pkgv(&[("scene.json", &scene_with_script(script))]),
+        )
+        .unwrap();
+        let fixed = Resolution::Fixed {
+            width: 1920,
+            height: 1080,
+        };
+        for (item, entry) in [(&loose, "scene.json"), (&packed, "scene.pkg")] {
+            assert_eq!(
+                probe(item, "scene", Some(entry)),
+                Probe {
+                    resolution: fixed,
+                    pointer: Pointer {
+                        handlers: true,
+                        button: false,
+                    },
+                }
+            );
+        }
+        let plain = d.path().join("plain");
+        fs::create_dir(&plain).unwrap();
+        fs::write(
+            plain.join("scene.json"),
+            scene_with_script("export function update(v) { return v; }"),
+        )
+        .unwrap();
+        assert_eq!(
+            probe(&plain, "scene", Some("scene.json")),
+            Probe {
+                resolution: fixed,
+                pointer: Pointer::default(),
+            }
+        );
+        // Only scenes run SceneScript.
+        fs::write(loose.join("index.html"), b"<p>").unwrap();
+        assert_eq!(
+            probe(&loose, "web", Some("index.html")),
+            Probe {
+                resolution: Resolution::Dynamic,
+                pointer: Pointer::default(),
+            }
         );
     }
 

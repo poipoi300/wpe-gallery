@@ -619,16 +619,67 @@ impl Gallery {
                     })),
             );
 
+        // Renderer gaps are confirmed for scenes only; web audio and input
+        // were not tested.
+        let scene = item.kind.eq_ignore_ascii_case("scene");
+        let gaps = &self.renderer_gaps;
+        let tested_build = gaps.tested_build.as_ref().filter(|_| scene);
+        let audio_notice = tested_build.map(|build| {
+            format!(
+                "This renderer build ({build}) captures sound in mono, so left and right \
+                 react the same, and particles set to swirl with sound stay still."
+            )
+        });
+        let cursor_notice = if scene && item.cursor_events && gaps.cursor_events {
+            Some("This renderer doesn’t send clicks or pointer movement to these scripts.".into())
+        } else if item.cursor_button {
+            tested_build.map(|build| {
+                format!(
+                    "This renderer build ({build}) never reports a pressed button to these \
+                     scripts, so clicks and drags do nothing."
+                )
+            })
+        } else {
+            None
+        };
         let fields = v_flex()
             .gap_2()
             .child(detail_row("Type", friendly_kind(&item.kind)))
+            .when(scene && (item.cursor_events || item.cursor_button), |fields| {
+                fields.child(
+                    v_flex()
+                        .gap_1()
+                        .items_start()
+                        .debug_selector(|| "pointer-reactive".into())
+                        .child(detail_row("Pointer reactive", "Scripted in scene".into()).w_full())
+                        .when_some(cursor_notice, |row, notice| {
+                            row.child(
+                                div()
+                                    .debug_selector(|| "cursor-notice".into())
+                                    .child(muted(notice).text_xs()),
+                            )
+                        }),
+                )
+            })
             .when(item.audio_reactive, |fields| {
                 fields.child(
                     v_flex()
                         .gap_1()
                         .items_start()
                         .child(detail_row("Audio reactive", "Declared in project".into()).w_full())
-                        .child(muted("Audio response depends on the installed renderer.").text_xs())
+                        .map(|row| match audio_notice {
+                            Some(notice) => row.child(
+                                div()
+                                    .debug_selector(|| "audio-notice".into())
+                                    .child(muted(notice).text_xs()),
+                            ),
+                            None => row.child(
+                                div().debug_selector(|| "audio-hint".into()).child(
+                                    muted("Audio response depends on the installed renderer.")
+                                        .text_xs(),
+                                ),
+                            ),
+                        })
                         .when(cfg!(target_os = "linux"), |row| {
                             row.child(
                                 div()

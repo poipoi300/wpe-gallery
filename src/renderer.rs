@@ -18,6 +18,7 @@ use std::{
 pub mod audio;
 #[cfg(target_os = "linux")]
 mod bounded;
+pub mod capabilities;
 pub mod compat;
 pub mod playback;
 #[cfg(target_os = "linux")]

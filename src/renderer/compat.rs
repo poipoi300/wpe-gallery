@@ -447,7 +447,7 @@ fn is_libcef(soname: &str) -> bool {
     soname == "libcef.so" || soname.starts_with("libcef.so.")
 }
 
-fn open_regular_file(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -477,7 +477,7 @@ fn read_prefix(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(total)
 }
 
-fn read_bounded(file: File, limit: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_bounded(file: File, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
@@ -487,6 +487,44 @@ fn read_bounded(file: File, limit: u64) -> io::Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+/// The renderer's executable and its `liblinux-wallpaperengine-lib.so*`
+/// helper, canonical and resolved as [`diagnose_renderer`] does, without
+/// running anything. Empty when the executable cannot be resolved.
+pub(crate) fn renderer_images(renderer_path: &Path) -> Vec<PathBuf> {
+    let Some(binary) = resolve_binary(renderer_path) else {
+        return Vec::new();
+    };
+    let helper = parse_elf64_dynamic(&binary).ok().and_then(|info| {
+        let origin = binary.parent().unwrap_or_else(|| Path::new("/"));
+        let dirs = resolve_search_dirs(origin, &info);
+        info.needed
+            .iter()
+            .filter(|dep| dep.starts_with("liblinux-wallpaperengine-lib.so"))
+            .find_map(|dep| find_in_dirs(&dirs, dep).or_else(|| find_in_standard_dirs(dep)))
+    });
+    let mut images = vec![binary];
+    images.extend(helper.map(|helper| fs::canonicalize(&helper).unwrap_or(helper)));
+    images
+}
+
+fn resolve_binary(renderer_path: &Path) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(renderer_path).ok()?;
+    let mut header = [0u8; 4];
+    let read = open_regular_file(&canonical)
+        .and_then(|mut file| read_prefix(&mut file, &mut header))
+        .ok()?;
+    if read >= 4 && &header == ELF_MAGIC {
+        return Some(canonical);
+    }
+    if read < 2 || &header[..2] != b"#!" {
+        return None;
+    }
+    let script = open_regular_file(&canonical)
+        .and_then(|file| read_bounded(file, MAX_WRAPPER_BYTES))
+        .ok()?;
+    fs::canonicalize(parse_wrapper_target(&script)?).ok()
 }
 
 /// Parses a simple shell wrapper script such as Arch Linux's `/usr/bin/linux-wallpaperengine`:
@@ -890,12 +928,12 @@ fn i64_le(bytes: &[u8]) -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Builds a minimal valid ELF64 little-endian binary containing a PT_LOAD
     /// and PT_DYNAMIC segment with the requested DT_NEEDED and optional DT_RUNPATH.
-    fn synthetic_elf64(needed: &[&str], runpath: Option<&str>) -> Vec<u8> {
+    pub(crate) fn synthetic_elf64(needed: &[&str], runpath: Option<&str>) -> Vec<u8> {
         let mut strtab = vec![0u8];
         let mut push_str = |s: &str| -> u64 {
             let off = strtab.len() as u64;

@@ -445,6 +445,8 @@ mod tests {
             description: desc.into(),
             properties: serde_json::Value::Null,
             audio_reactive: false,
+            cursor_events: false,
+            cursor_button: false,
             preview: None,
             content_rating: rating.map(String::from),
             resolution,

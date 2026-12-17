@@ -36,6 +36,12 @@ pub struct Wallpaper {
     pub description: String,
     pub properties: serde_json::Value,
     pub audio_reactive: bool,
+    /// A scene script handles SceneScript cursor events.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cursor_events: bool,
+    /// A scene script reads the left button state, `input.cursorLeftDown`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cursor_button: bool,
     pub preview: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_rating: Option<String>,
@@ -366,7 +372,10 @@ fn read(path: &Path) -> Result<Wallpaper> {
         })
         .unwrap_or_default();
     let content_rating = canonical_content_rating(v["contentrating"].as_str());
-    let resolution = media::probe_resolution(path, &kind, v["file"].as_str());
+    let media::Probe {
+        resolution,
+        pointer,
+    } = media::probe(path, &kind, v["file"].as_str());
     let stats = media::tree_stats(path);
     let meta = SearchMeta::build(
         &title,
@@ -386,6 +395,8 @@ fn read(path: &Path) -> Result<Wallpaper> {
         description,
         properties: v["general"]["properties"].clone(),
         audio_reactive: v["general"]["supportsaudioprocessing"].as_bool() == Some(true),
+        cursor_events: pointer.handlers,
+        cursor_button: pointer.button,
         preview,
         content_rating,
         resolution,
@@ -1094,6 +1105,42 @@ mod tests {
         );
         #[cfg(unix)]
         assert!(skipped.iter().any(|s| s.path == w1.join("1003")));
+    }
+
+    #[test]
+    fn scan_marks_scenes_whose_scripts_handle_the_cursor() {
+        let d = tempfile::tempdir().unwrap();
+        let content = d.path().join("steamapps/workshop/content/431960");
+        for (id, script) in [
+            ("1", "export function cursorClick() {}"),
+            ("2", "export function update(v) { return v; }"),
+            (
+                "3",
+                "export function update(v) { return input.cursorLeftDown ? 1 : v; }",
+            ),
+        ] {
+            let dir = content.join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("project.json"),
+                r#"{"title":"S","type":"scene","file":"scene.json"}"#,
+            )
+            .unwrap();
+            fs::write(
+                dir.join("scene.json"),
+                serde_json::json!({"objects": [{"alpha": {"script": script, "value": 1}}]})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        let (items, _) = scan_roots_with_cancel(&[d.path().to_path_buf()], &AtomicBool::new(false));
+        let by_id = |id: &str| items.iter().find(|item| item.id == id).unwrap();
+        assert!(by_id("1").cursor_events && !by_id("1").cursor_button);
+        assert!(!by_id("2").cursor_events && !by_id("2").cursor_button);
+        assert!(!by_id("3").cursor_events && by_id("3").cursor_button);
+        let json = serde_json::to_string(&items).unwrap();
+        assert_eq!(json.matches(r#""cursor_events":true"#).count(), 1, "{json}");
+        assert_eq!(json.matches(r#""cursor_button":true"#).count(), 1, "{json}");
     }
 
     /// Issue #2: dates and download state come from Steam's record in the

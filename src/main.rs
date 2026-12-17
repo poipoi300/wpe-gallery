@@ -30,6 +30,7 @@ type ScanFn = dyn Fn(&AtomicBool) -> (Vec<library::Wallpaper>, Vec<library::Skip
 type VerifyFn =
     dyn Fn(Vec<(String, PathBuf)>, futures::channel::mpsc::UnboundedSender<Update>) + Send + Sync;
 type RendererProbeFn = dyn Fn() -> renderer::compat::RendererDiagnostic + Send + Sync;
+type GapsProbeFn = dyn Fn() -> renderer::capabilities::RendererGaps + Send + Sync;
 type PlaybackProbeFn = dyn Fn() -> anyhow::Result<renderer::playback::Capabilities> + Send + Sync;
 #[cfg(target_os = "linux")]
 type AudioProbeFn = dyn Fn() -> renderer::audio::Status + Send + Sync;
@@ -46,6 +47,7 @@ struct GalleryEnv {
     scanner: Arc<ScanFn>,
     verifier: Arc<VerifyFn>,
     renderer_probe: Arc<RendererProbeFn>,
+    gaps_probe: Arc<GapsProbeFn>,
     playback_probe: Arc<PlaybackProbeFn>,
     #[cfg(target_os = "linux")]
     audio_probe: Arc<AudioProbeFn>,
@@ -63,6 +65,7 @@ impl GalleryEnv {
             scanner: Arc::new(library::scan_with_cancel),
             verifier: Arc::new(verify_all),
             renderer_probe: Arc::new(renderer::compat::diagnose_default),
+            gaps_probe: Arc::new(renderer::capabilities::probe_default),
             playback_probe: Arc::new(renderer::playback::Capabilities::probe),
             #[cfg(target_os = "linux")]
             audio_probe: Arc::new(renderer::audio::probe),
@@ -135,7 +138,10 @@ struct Gallery {
     recheck_tasks: HashMap<String, Task<()>>,
     verification: Verification,
     renderer_compat: Option<renderer::compat::RendererDiagnostic>,
+    /// Renderer gaps the inspector explains; none until probed.
+    renderer_gaps: renderer::capabilities::RendererGaps,
     renderer_probe_task: Option<Task<()>>,
+    renderer_gaps_task: Option<Task<()>>,
     #[cfg(test)]
     renders: usize,
 }
@@ -349,7 +355,9 @@ impl Gallery {
                 total: count,
             },
             renderer_compat: None,
+            renderer_gaps: Default::default(),
             renderer_probe_task: None,
+            renderer_gaps_task: None,
             #[cfg(test)]
             renders: 0,
         };
@@ -487,6 +495,17 @@ impl Gallery {
     fn probe_renderer_compat(&mut self, cx: &mut Context<Self>) {
         let probe = self.env.renderer_probe.clone();
         let job = cx.background_executor().spawn(async move { probe() });
+        // A separate job, so scanning the renderer's files never delays the
+        // web startup warning.
+        let gaps_probe = self.env.gaps_probe.clone();
+        let gaps_job = cx.background_executor().spawn(async move { gaps_probe() });
+        self.renderer_gaps_task = Some(cx.spawn(async move |this, cx| {
+            let gaps = gaps_job.await;
+            _ = this.update(cx, |this, cx| {
+                this.renderer_gaps = gaps;
+                cx.notify();
+            });
+        }));
         self.renderer_probe_task = Some(cx.spawn(async move |this, cx| {
             let diagnostic = job.await;
             _ = this.update(cx, |this, cx| {
@@ -1390,6 +1409,17 @@ fn main() -> anyhow::Result<()> {
         println!("{}", serde_json::to_string(&renderer::audio::probe())?);
         return Ok(());
     }
+    if args.get(1).is_some_and(|a| a == "--renderer-gaps") {
+        let gaps = match args.get(2) {
+            Some(path) => renderer::capabilities::probe(
+                std::path::Path::new(path),
+                std::path::Path::new(renderer::capabilities::PACKAGE_DB),
+            ),
+            None => renderer::capabilities::probe_default(),
+        };
+        println!("{}", serde_json::to_string_pretty(&gaps)?);
+        return Ok(());
+    }
     if args.get(1).is_some_and(|a| a == "--diagnose-renderer") {
         let diag = match args.get(2) {
             Some(path) => renderer::compat::diagnose_renderer(std::path::Path::new(path)),
@@ -1503,6 +1533,8 @@ mod tests {
             description: description.into(),
             properties: serde_json::Value::Null,
             audio_reactive: false,
+            cursor_events: false,
+            cursor_button: false,
             preview: None,
             content_rating: rating.map(String::from),
             resolution,
@@ -1570,6 +1602,8 @@ mod tests {
                 let _ = sender.unbounded_send(Update::Complete);
             }),
             renderer_probe: Arc::new(ok_renderer_diag),
+            // Never read the host's renderer or package database.
+            gaps_probe: Arc::new(renderer::capabilities::RendererGaps::default),
             playback_probe: Arc::new(|| {
                 Ok(renderer::playback::Capabilities {
                     fps: true,
@@ -2471,6 +2505,101 @@ mod tests {
         cx.run_until_parked();
         assert!(view.debug_bounds("steam-download-state").is_none());
         assert!(view.debug_bounds("steam-update-hint").is_none());
+    }
+
+    #[gpui::test]
+    fn inspector_explains_confirmed_renderer_gaps(cx: &mut TestAppContext) {
+        use renderer::capabilities::RendererGaps;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut handlers = wallpaper("1001");
+        handlers.audio_reactive = true;
+        handlers.cursor_events = true;
+        let mut web = wallpaper("1002");
+        web.kind = "web".into();
+        web.audio_reactive = true;
+        web.cursor_events = true;
+        let mut button = wallpaper("1003");
+        button.cursor_button = true;
+        let plain = wallpaper("1004");
+        let items = vec![handlers, web, button, plain];
+        let shown = |view: &mut VisualTestContext| {
+            [
+                "pointer-reactive",
+                "cursor-notice",
+                "audio-notice",
+                "audio-hint",
+            ]
+            .into_iter()
+            .filter(|name| view.debug_bounds(name).is_some())
+            .collect::<Vec<_>>()
+        };
+        let tested = Some("r643.a0ddce58-2".to_owned());
+        // Per gap probe, what each wallpaper's inspector shows.
+        for (gaps, expected) in [
+            (
+                RendererGaps::default(),
+                [
+                    vec!["pointer-reactive", "audio-hint"],
+                    vec!["audio-hint"],
+                    vec!["pointer-reactive"],
+                    vec![],
+                ],
+            ),
+            (
+                RendererGaps {
+                    cursor_events: true,
+                    tested_build: None,
+                },
+                [
+                    vec!["pointer-reactive", "cursor-notice", "audio-hint"],
+                    vec!["audio-hint"],
+                    vec!["pointer-reactive"],
+                    vec![],
+                ],
+            ),
+            (
+                RendererGaps {
+                    cursor_events: false,
+                    tested_build: tested.clone(),
+                },
+                [
+                    vec!["pointer-reactive", "audio-notice"],
+                    vec!["audio-hint"],
+                    vec!["pointer-reactive", "cursor-notice"],
+                    vec![],
+                ],
+            ),
+            (
+                RendererGaps {
+                    cursor_events: true,
+                    tested_build: tested.clone(),
+                },
+                [
+                    vec!["pointer-reactive", "cursor-notice", "audio-notice"],
+                    vec!["audio-hint"],
+                    vec!["pointer-reactive", "cursor-notice"],
+                    vec![],
+                ],
+            ),
+        ] {
+            // A fresh window per wallpaper: each starts with it selected.
+            for (index, expected) in expected.iter().enumerate() {
+                let mut env = test_env(tmp.path());
+                let probed = gaps.clone();
+                env.gaps_probe = Arc::new(move || probed.clone());
+                let (window, gallery) =
+                    open_gallery(cx, items.clone(), Vec::new(), Some(index), env);
+                mark_all_safe(cx, window, &gallery, items.len());
+                let mut view = VisualTestContext::from_window(window.into(), cx);
+                let id = view.update(|_, cx| {
+                    let gallery = gallery.read(cx);
+                    gallery.items[gallery.selected].id.clone()
+                });
+                assert_eq!(id, items[index].id);
+                assert_eq!(&shown(&mut view), expected, "{gaps:?} {id}");
+                view.update(|_, cx| assert!(!gallery.read(cx).has_diagnostics()));
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
