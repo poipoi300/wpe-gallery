@@ -136,7 +136,9 @@ that connector, so a virtual output named like a display cannot take its wallpap
 uses its `displays` entry first, else its connector entry, and Apply to a display with an
 identity replaces its connector entry.
 
-Only reviewed-safe, hash-matching items can be applied. Only the chosen output changes; existing assignments for other outputs survive.
+Only reviewed-safe, hash-matching items can be applied. In Independent mode,
+Apply changes the selected output and preserves the other assignments. See
+[Wallpaper properties](#wallpaper-properties) for shared overrides.
 The file is written to a temporary file in the same directory, synced and renamed.
 Malformed or future-version configurations produce an error rather than being
 overwritten. Run one app instance when editing assignments.
@@ -155,8 +157,31 @@ wallpapers from it does not stall swaps.
 Non-runnable Workshop items (such as Wallpaper Engine presets without a `type` or `file` in `project.json`) are hidden from the default `Safe only` grid and refused by both Apply and the launcher.
 Before assignments.json exists, WPE_BG and WPE_OUTPUT (a display identity or connector name) from wallpaper.env retain
 their single-display behavior, subject to the same whitelist checks; unset WPE_OUTPUT uses the first active Wayland output (niri fallback). Remove assignments.json to return to that mode.
-Disconnected-output assignments are retained; edit the file to remove stale names
-and reopen the app after display changes. Hotplug handling is future work.
+### Display modes and profiles
+
+The display menu refreshes as outputs connect or disconnect. If a selected
+display disappears, select another target or wait for it to return.
+
+- **Independent** lets each display have its own wallpaper.
+- **Clone across connected displays** applies the same wallpaper separately to
+  every display in the group using the renderer's `--screen-root` option.
+- **Span across connected displays** uses one canvas across the group when the
+  installed renderer advertises `--screen-span`.
+
+Choose a mode and apply a wallpaper to save the group and its membership.
+**Restore independent assignments** brings back the saved individual wallpapers.
+If a group member disconnects, the launcher tries the verified independent
+assignments and restores the group when all members are available. Newly
+connected displays do not join a saved group automatically. Outputs with a
+unique serial reported by niri keep their group membership across connector
+renames. Other group members are tied to the selected connector.
+
+**Save display profile** stores the current layout, independent assignments,
+and wallpaper properties in `display-profiles.json` alongside `assignments.json`.
+Use **Restore profile** in the display menu to apply a saved profile. Outputs
+outside the profile keep their assignments. A missing group member leaves the
+current layout in place. When no saved assignment has a connected display, the
+launcher waits for one to return. These display modes and Apply use Linux Wayland.
 
 The launcher checks assignment overrides against each project's declarations
 before starting the shared renderer. See [Wallpaper properties](#wallpaper-properties).
@@ -226,15 +251,17 @@ so every output goes straight from the old wallpaper to the new one, with no bar
 background in between. Readiness is the renderer's own `--screenshot` file in a
 private temporary directory; after 15 s without it (for example, paused behind a
 fullscreen window) an ordinary launch can replace the renderer without a
-screenshot. Applying or clearing property overrides requires the readiness
-screenshot before replacing the old renderer. `last-safe-assignments.json`
+screenshot. An interactive Apply or a grouped launch requires the readiness
+screenshot before replacing the old renderer. Apply stages the requested
+configuration in its private runtime request. The launcher checks the same
+Wayland output instances before launch and promotion, then saves the new
+assignments before replacing the current renderer. `last-safe-assignments.json`
 is updated only once the new renderer is promoted, so a crashing replacement never
 poisons the fallback. The supervisor publishes reload state in
-`$XDG_RUNTIME_DIR/wpe-gallery/supervisor.json` (correlated with a per-Apply
-request ID in `request.json`) so Apply stays in `Applying…` until the launcher
-reports readiness for the requested assignment, or restores the previous
-`assignments.json` state and reports the error if the reload fails, omits the
-output, or falls back. A replacement that exits
+`$XDG_RUNTIME_DIR/wpe-gallery/supervisor.json` and retains the terminal result
+for the active Apply request so Apply stays in `Applying…` until the launcher
+reports readiness for the requested assignments. A failed Apply leaves the
+saved assignments in place and reports the error. A replacement that exits
 before presenting leaves the current renderer running and is logged; a reload in
 which no assignment verifies stops the renderer, as a restart would. Units without
 `ExecReload` are restarted. The reload needs wpe-gallery 0.2.5 or newer; with

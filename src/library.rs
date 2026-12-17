@@ -1,12 +1,12 @@
 use crate::{
-    backend::Output,
+    backend::{Output, OutputKey},
     browse::SearchMeta,
     media::{self, Resolution},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt, fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -377,6 +377,65 @@ pub struct Assignment {
     #[serde(default)]
     pub properties: crate::properties::Overrides,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupMode {
+    Clone,
+    Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayGroup {
+    pub mode: GroupMode,
+    pub members: BTreeSet<OutputKey>,
+    /// Keep explicit overrides attached to the display originally found on a
+    /// port, even when the compositor cannot report a stable serial.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub connector_identities: BTreeMap<String, String>,
+    pub assignment: Assignment,
+}
+
+impl DisplayGroup {
+    fn matches_member(&self, key: &OutputKey, output: &Output) -> bool {
+        key.matches(output)
+            && match key {
+                OutputKey::Connector(name) if !self.assignment.properties.is_empty() => {
+                    self.connector_identities.get(name) == output.identity.as_ref()
+                }
+                _ => true,
+            }
+    }
+
+    pub fn resolve<'a>(&self, outputs: &'a [Output]) -> Result<Vec<&'a Output>> {
+        anyhow::ensure!(
+            self.members.len() >= 2,
+            "A display group requires two or more displays."
+        );
+        let resolved: Vec<_> = self
+            .members
+            .iter()
+            .map(|key| {
+                outputs
+                    .iter()
+                    .find(|output| self.matches_member(key, output))
+                    .with_context(|| format!("Display {} is disconnected or changed.", key.label()))
+            })
+            .collect::<Result<_>>()?;
+        anyhow::ensure!(
+            resolved
+                .iter()
+                .map(|output| &output.name)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == resolved.len(),
+            "Two group members resolve to the same connector."
+        );
+        Ok(resolved)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -387,6 +446,8 @@ pub struct Config {
     /// Keyed by display identity (`backend::Output::identity`), whatever connector it is on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub displays: BTreeMap<String, Assignment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<DisplayGroup>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -394,10 +455,37 @@ impl Default for Config {
             version: 1,
             outputs: BTreeMap::new(),
             displays: BTreeMap::new(),
+            group: None,
         }
     }
 }
 impl Config {
+    pub fn active_assignment(&self, output: &Output, connected: &[Output]) -> Option<&Assignment> {
+        if self
+            .group
+            .as_ref()
+            .is_some_and(|group| group.resolve(connected).is_ok())
+        {
+            self.effective(output)
+        } else {
+            self.get(output)
+        }
+    }
+
+    /// The wallpaper for a member when the saved group is enabled.
+    pub fn effective(&self, output: &Output) -> Option<&Assignment> {
+        self.group
+            .as_ref()
+            .filter(|group| {
+                group
+                    .members
+                    .iter()
+                    .any(|key| group.matches_member(key, output))
+            })
+            .map(|group| &group.assignment)
+            .or_else(|| self.get(output))
+    }
+
     /// The output's entry: by its identity, else by its connector.
     pub fn get(&self, output: &Output) -> Option<&Assignment> {
         output
@@ -431,11 +519,12 @@ impl Config {
         self.outputs
             .values()
             .chain(self.displays.values())
+            .chain(self.group.iter().map(|group| &group.assignment))
             .any(|a| !a.properties.is_empty())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.outputs.is_empty() && self.displays.is_empty()
+        self.outputs.is_empty() && self.displays.is_empty() && self.group.is_none()
     }
 }
 pub fn config_path() -> PathBuf {
@@ -445,17 +534,65 @@ pub fn config_path() -> PathBuf {
         .join("linux-wallpaperengine/assignments.json")
 }
 pub fn load_config(path: &Path) -> Result<Config> {
+    Ok(read_config(path)?.unwrap_or_default())
+}
+
+pub(crate) fn read_config(path: &Path) -> Result<Option<Config>> {
     let c: Config = match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
+    validate_config(&c)?;
+    Ok(Some(c))
+}
+
+fn validate_config(config: &Config) -> Result<()> {
     anyhow::ensure!(
-        c.version == 1,
+        config.version == 1,
         "unsupported assignments version {}",
-        c.version
+        config.version
     );
-    Ok(c)
+    if let Some(group) = &config.group {
+        anyhow::ensure!(
+            group.members.len() >= 2 && crate::safety::valid_id(&group.assignment.wallpaper_id),
+            "Invalid display group"
+        );
+    }
+    Ok(())
+}
+
+pub fn load_profiles(assignments: &Path) -> Result<BTreeMap<String, Config>> {
+    let path = assignments.with_file_name("display-profiles.json");
+    let profiles: BTreeMap<String, Config> = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(error) => return Err(error.into()),
+    };
+    for profile in profiles.values() {
+        validate_config(profile)?;
+    }
+    Ok(profiles)
+}
+
+pub fn save_profile(assignments: &Path, name: &str) -> Result<()> {
+    let name = name.trim();
+    anyhow::ensure!(!name.is_empty(), "Enter a display profile name.");
+    let _lock = lock_config(assignments)?;
+    let mut profiles = load_profiles(assignments)?;
+    anyhow::ensure!(
+        !profiles.contains_key(name),
+        "A display profile with that name already exists."
+    );
+    let config = load_config(assignments)?;
+    anyhow::ensure!(
+        !config.is_empty(),
+        "Apply a wallpaper before saving a display profile."
+    );
+    profiles.insert(name.to_owned(), config);
+    let mut bytes = serde_json::to_vec_pretty(&profiles)?;
+    bytes.push(b'\n');
+    write_atomic_bytes(&assignments.with_file_name("display-profiles.json"), &bytes)
 }
 /// Advisory lock serializing updates and rollbacks on an assignments file.
 pub struct ConfigLock(#[allow(dead_code)] fs::File);
@@ -511,11 +648,7 @@ pub(crate) fn edit_assignments_locked<T>(
         Some(bytes) => serde_json::from_slice(bytes)?,
         None => Config::default(),
     };
-    anyhow::ensure!(
-        config.version == 1,
-        "unsupported assignments version {}",
-        config.version
-    );
+    validate_config(&config)?;
     let result = edit(&mut config)?;
     let mut written = serde_json::to_vec_pretty(&config)?;
     written.push(b'\n');
@@ -585,6 +718,77 @@ pub fn restore_assignment_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_group_follows_serials_without_overwriting_independent_assignments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("assignments.json");
+        let first = Output {
+            identity: Some("Acme View 101".into()),
+            serial: "101".into(),
+            ..connector("DP-1")
+        };
+        let second = Output {
+            identity: Some("Acme View 102".into()),
+            serial: "102".into(),
+            ..connector("DP-2")
+        };
+        save_assignment(&path, &first, "111").unwrap();
+        save_assignment(&path, &second, "222").unwrap();
+        let mut independent = load_config(&path).unwrap();
+        assert!(independent.group.is_none());
+        independent.group = Some(DisplayGroup {
+            mode: GroupMode::Span,
+            members: [first.key(), second.key()].into(),
+            connector_identities: Default::default(),
+            assignment: Assignment {
+                wallpaper_id: "333".into(),
+                ..Default::default()
+            },
+        });
+        write_config(&path, &independent).unwrap();
+        save_profile(&path, "Office").unwrap();
+        assert!(save_profile(&path, "Office").is_err());
+        let renamed = Output {
+            name: "DP-4".into(),
+            ..first
+        };
+        let profiles = load_profiles(&path).unwrap();
+        let saved = &profiles["Office"];
+        assert_eq!(saved.get(&renamed).unwrap().wallpaper_id, "111");
+        assert_eq!(saved.effective(&renamed).unwrap().wallpaper_id, "333");
+        let group = saved.group.as_ref().unwrap();
+        assert!(group.resolve(std::slice::from_ref(&renamed)).is_err());
+        assert_eq!(group.resolve(&[renamed, second]).unwrap()[0].name, "DP-4");
+        assert_eq!(load_config(&path).unwrap(), independent);
+    }
+
+    #[test]
+    fn connector_group_refuses_overrides_on_a_different_reported_display() {
+        let first = Output {
+            identity: Some("Acme View".into()),
+            ..connector("DP-1")
+        };
+        let second = connector("DP-2");
+        let mut group = DisplayGroup {
+            mode: GroupMode::Clone,
+            members: [first.key(), second.key()].into(),
+            connector_identities: [("DP-1".into(), "Acme View".into())].into(),
+            assignment: Assignment {
+                wallpaper_id: "111".into(),
+                properties: [("visible".into(), serde_json::json!(true))].into(),
+            },
+        };
+        assert!(group.resolve(&[first.clone(), second.clone()]).is_ok());
+        let replacement = Output {
+            identity: Some("Acme Other".into()),
+            ..first
+        };
+        let connected = [replacement, second];
+        assert!(group.resolve(&connected).is_err());
+        group.assignment.properties.clear();
+        assert!(group.resolve(&connected).is_ok());
+    }
     #[test]
     fn steam_paths_and_escapes() {
         assert_eq!(

@@ -1,6 +1,6 @@
 use crate::{
     backend::Output,
-    library::{self, Assignment, Config},
+    library::{self, Assignment, Config, GroupMode},
     properties::{self, Definition},
     safety,
 };
@@ -57,8 +57,35 @@ pub struct ApplyRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedApply {
+    /// The candidate is staged until the replacement is ready. The live file
+    /// remains usable by a restarting supervisor if this request never presents.
     pub assignments: Config,
-    pub require_readiness: bool,
+    pub targets: Vec<Output>,
+    pub owner: ProcessId,
+    pub config_path: PathBuf,
+    pub original_revision: Option<[u8; 32]>,
+}
+
+impl ExpectedApply {
+    fn validate_config(&self) -> Result<()> {
+        ensure!(
+            self.config_path == library::config_path(),
+            "The gallery and renderer service use different assignment files."
+        );
+        let committed = library::read_config(&self.config_path)?;
+        ensure!(
+            config_revision(committed.as_ref())? == self.original_revision,
+            "Display assignments changed during Apply."
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn config_revision(config: Option<&Config>) -> Result<Option<[u8; 32]>> {
+    use sha2::Digest as _;
+    config
+        .map(|config| Ok(sha2::Sha256::digest(serde_json::to_vec(config)?).into()))
+        .transpose()
 }
 
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -90,6 +117,14 @@ pub fn current_process_id() -> ProcessId {
     ProcessId {
         pid,
         start_time: proc_start_time(pid).unwrap_or(0),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn current_process_id() -> ProcessId {
+    ProcessId {
+        pid: std::process::id(),
+        start_time: 0,
     }
 }
 
@@ -327,12 +362,30 @@ mod runtime_store {
 const STATUS_FILE: &std::ffi::CStr = c"supervisor.json";
 #[cfg(unix)]
 const REQUEST_FILE: &std::ffi::CStr = c"request.json";
+#[cfg(unix)]
+const APPLY_RESULT_FILE: &std::ffi::CStr = c"apply-result.json";
 
 #[cfg(unix)]
 pub fn read_supervisor_status() -> Option<SupervisorStatus> {
+    read_status(STATUS_FILE)
+}
+
+#[cfg(unix)]
+fn read_status(name: &std::ffi::CStr) -> Option<SupervisorStatus> {
     let dir = runtime_store::RuntimeDir::open(false).ok()??;
-    let bytes = dir.read_bytes(STATUS_FILE).ok()??;
+    let bytes = dir.read_bytes(name).ok()??;
     serde_json::from_slice(&bytes).ok()
+}
+
+pub(crate) fn read_apply_result(id: &str) -> Option<SupervisorStatus> {
+    #[cfg(unix)]
+    return read_status(APPLY_RESULT_FILE)
+        .filter(|status| status.request_id.as_deref() == Some(id));
+    #[cfg(not(unix))]
+    {
+        let _ = id;
+        None
+    }
 }
 
 #[cfg(not(unix))]
@@ -347,6 +400,11 @@ pub fn read_live_supervisor_status() -> Option<SupervisorStatus> {
 
 #[cfg(unix)]
 pub(crate) fn write_apply_request(id: &str, expected: Option<ExpectedApply>) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    ensure!(
+        read_apply_request().is_none(),
+        "Another display Apply is already in progress."
+    );
     let dir = runtime_store::RuntimeDir::open(true)?
         .context("The renderer runtime directory is unavailable.")?;
     let bytes = serde_json::to_vec(&ApplyRequest {
@@ -372,18 +430,24 @@ pub(crate) fn clear_apply_request_if(id: &str) {
     if serde_json::from_slice::<ApplyRequest>(&bytes).is_ok_and(|req| req.id == id) {
         dir.remove(REQUEST_FILE);
     }
+    if read_apply_result(id).is_some() {
+        dir.remove(APPLY_RESULT_FILE);
+    }
 }
 
 #[cfg(not(unix))]
 pub(crate) fn clear_apply_request_if(_id: &str) {}
 
 #[cfg(target_os = "linux")]
-pub(crate) fn take_apply_request() -> Option<ApplyRequest> {
+pub(crate) fn read_apply_request() -> Option<ApplyRequest> {
     let dir = runtime_store::RuntimeDir::open(false).ok()??;
     let bytes = dir.read_bytes(REQUEST_FILE).ok()??;
-    let req: ApplyRequest = serde_json::from_slice(&bytes).ok()?;
-    dir.remove(REQUEST_FILE);
-    Some(req)
+    let request: ApplyRequest = serde_json::from_slice(&bytes).ok()?;
+    request
+        .expected
+        .as_ref()
+        .is_none_or(|expected| process_alive(expected.owner))
+        .then_some(request)
 }
 
 #[cfg(target_os = "linux")]
@@ -392,6 +456,13 @@ pub(crate) fn write_supervisor_status(status: &SupervisorStatus) -> Result<()> {
         return Ok(());
     };
     let bytes = serde_json::to_vec(status)?;
+    if let Some(id) = status.request_id.as_deref()
+        && status.state != SupervisorState::Starting
+        && read_apply_request().is_some_and(|request| request.id == id)
+        && read_apply_result(id).is_none()
+    {
+        dir.write_atomic(APPLY_RESULT_FILE, &bytes)?;
+    }
     dir.write_atomic(STATUS_FILE, &bytes)
 }
 
@@ -591,6 +662,17 @@ impl fmt::Display for PropertyPlanError {
 
 impl std::error::Error for PropertyPlanError {}
 
+#[derive(Debug)]
+struct NoConnectedAssignments;
+
+impl fmt::Display for NoConnectedAssignments {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Waiting for a display with a saved wallpaper assignment.")
+    }
+}
+
+impl std::error::Error for NoConnectedAssignments {}
+
 /// The renderer applies each flag to every project declaring the key. Check
 /// raw key presence even for controls the UI cannot edit.
 fn property_arguments(selection: &Selection, outputs: &[Output]) -> Result<Vec<String>> {
@@ -664,44 +746,94 @@ fn property_arguments(selection: &Selection, outputs: &[Output]) -> Result<Vec<S
     Ok(args)
 }
 
-pub(crate) fn preflight_properties(
-    requested: &Config,
-    outputs: &[Output],
-    targets: &[Output],
-    assignment: &Assignment,
-    verified: &VerifiedProject,
-) -> Result<()> {
-    let selection = choose(requested, &load_previous(), outputs, |id| {
-        if id == assignment.wallpaper_id {
-            Ok(verified.clone())
-        } else {
-            verify_runnable(id)
-        }
-    });
-    property_arguments(&selection, outputs)?;
-    for target in targets {
-        ensure!(
-            selection.selected.get_exact(target) == Some(assignment)
-                && selection.fallbacks.get_exact(target).is_none(),
-            "Wallpaper properties were rejected for {}. Check that the display is connected and that the wallpaper and files are available.",
-            target.label()
-        );
-    }
-    Ok(())
-}
-
-pub(crate) fn last_safe_has_properties() -> bool {
-    let Ok(previous) = library::load_config(&previous_path()) else {
-        return false;
-    };
-    previous.has_properties()
-}
-
 fn load_previous() -> Config {
     library::load_config(&previous_path()).unwrap_or_else(|e| {
         eprintln!("wallpaperengine-start: cannot load last-safe assignments: {e:#}");
         Config::default()
     })
+}
+
+fn select_layout(
+    requested: &Config,
+    previous: &Config,
+    outputs: &[Output],
+    probe_span: impl FnOnce() -> Result<bool>,
+    verify: impl FnMut(&str) -> Result<VerifiedProject>,
+) -> Result<Selection> {
+    let Some(group) = &requested.group else {
+        return Ok(choose(requested, previous, outputs, verify));
+    };
+    let members = group.resolve(outputs)?;
+    ensure!(
+        members.iter().all(|output| output.lifetime.is_some()),
+        "Cannot confirm the Wayland displays in this group."
+    );
+    if group.mode == GroupMode::Span {
+        ensure!(
+            probe_span()?,
+            "The installed renderer does not support --screen-span."
+        );
+        ensure!(
+            members.iter().all(|output| !output.name.contains(',')),
+            "A display name cannot be used with --screen-span."
+        );
+    }
+    let mut overlay = requested.clone();
+    for output in &members {
+        overlay.insert(output, group.assignment.clone());
+    }
+    let mut selection = choose(&overlay, previous, outputs, verify);
+    for output in members {
+        ensure!(
+            selection
+                .selected
+                .get_exact(output)
+                .is_some_and(|applied| applied.wallpaper_id == group.assignment.wallpaper_id)
+                && selection.fallbacks.get_exact(output).is_none(),
+            "The group wallpaper was rejected for {}.",
+            output.label()
+        );
+    }
+    selection.selected.group = Some(group.clone());
+    Ok(selection)
+}
+
+fn layout_arguments(selection: &Selection, outputs: &[Output]) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    let mut roots = selection.paths.clone();
+    if let Some(group) = &selection.selected.group
+        && group.mode == GroupMode::Span
+    {
+        let mut names = Vec::new();
+        let mut path = None;
+        for output in group.resolve(outputs)? {
+            let member = roots.remove(&output.name).context("Missing span output")?;
+            path = Some(member);
+            names.push(output.name.as_str());
+        }
+        names.sort_unstable();
+        args.extend([
+            "--screen-span".into(),
+            names.join(","),
+            "--bg".into(),
+            path.context("Missing span wallpaper")?
+                .to_string_lossy()
+                .into_owned(),
+            "--scaling".into(),
+            "fill".into(),
+        ]);
+    }
+    for (output, path) in roots {
+        args.extend([
+            "--screen-root".into(),
+            output,
+            "--bg".into(),
+            path.to_string_lossy().into_owned(),
+            "--scaling".into(),
+            "fill".into(),
+        ]);
+    }
+    Ok(args)
 }
 
 pub(crate) struct LaunchPlan {
@@ -728,7 +860,13 @@ impl LaunchPlan {
             ),
         ] {
             for (key, assignment) in wanted {
-                if selected.get(key) != Some(assignment) || fallbacks.contains_key(key) {
+                // Selection validates and normalizes the requested properties,
+                // including values that have since become the project's defaults.
+                if !selected
+                    .get(key)
+                    .is_some_and(|applied| applied.wallpaper_id == assignment.wallpaper_id)
+                    || fallbacks.contains_key(key)
+                {
                     return Err(PropertyPlanError(format!(
                         "Display {key} changed or its assignment was rejected before the renderer started."
                     )).into());
@@ -736,6 +874,29 @@ impl LaunchPlan {
             }
         }
         Ok(())
+    }
+
+    fn confirm_request(&self, expected: &ExpectedApply) -> Result<()> {
+        ensure!(
+            self.selected.group == expected.assignments.group,
+            "The requested display layout could not be prepared."
+        );
+        let mut assignments = Config::default();
+        for target in &expected.targets {
+            ensure!(
+                self.outputs
+                    .iter()
+                    .any(|output| output.same_endpoint(target)),
+                "Display {} changed before the renderer started.",
+                target.label()
+            );
+            let wanted = expected
+                .assignments
+                .effective(target)
+                .context("Missing requested assignment")?;
+            assignments.insert(target, wanted.clone());
+        }
+        self.confirm_expected(&assignments)
     }
 
     #[cfg(target_os = "linux")]
@@ -747,16 +908,43 @@ impl LaunchPlan {
             .collect()
     }
 
-    pub fn record_last_safe(&self) -> Result<()> {
+    fn last_safe(&self) -> Config {
         let mut selected = self.selected.clone();
+        if let Some(group) = &selected.group
+            && let Ok(members) = group.resolve(&self.outputs)
+        {
+            for output in members {
+                if let Some(key) = &output.identity {
+                    selected.displays.remove(key);
+                    if let Some(assignment) = self.previous.displays.get(key) {
+                        selected.displays.insert(key.clone(), assignment.clone());
+                    }
+                }
+                selected.outputs.remove(&output.name);
+                if let Some(assignment) = self.previous.outputs.get(&output.name) {
+                    selected
+                        .outputs
+                        .insert(output.name.clone(), assignment.clone());
+                }
+            }
+        }
         keep_absent(&mut selected, &self.previous, &self.outputs);
-        library::write_config(&previous_path(), &selected)
+        selected
+    }
+
+    pub fn record_last_safe(&self) -> Result<()> {
+        library::write_config(&previous_path(), &self.last_safe())
     }
 }
-pub(crate) fn plan(expected: Option<&Config>, launching: bool) -> Result<LaunchPlan> {
+pub(crate) fn plan(expected: Option<&ExpectedApply>, launching: bool) -> Result<LaunchPlan> {
+    if let Some(expected) = expected {
+        expected.validate_config()?;
+    }
     let previous = load_previous();
     let discovered = crate::backend::discover();
-    let requested = if library::config_path().exists() {
+    let requested = if let Some(expected) = expected {
+        Ok(expected.assignments.clone())
+    } else if library::config_path().exists() {
         library::load_config(&library::config_path())
     } else {
         legacy(discovered.as_deref().unwrap_or_default())
@@ -783,10 +971,49 @@ pub(crate) fn plan(expected: Option<&Config>, launching: bool) -> Result<LaunchP
             })
             .collect()
     });
+    if requested.group.is_some() && outputs.iter().all(|output| output.lifetime.is_none()) {
+        return Err(NoConnectedAssignments.into());
+    }
+    if expected.is_none()
+        && !display_discovery_failed
+        && !requested.is_empty()
+        && !outputs.iter().any(|output| requested.get(output).is_some())
+        && requested
+            .group
+            .as_ref()
+            .is_none_or(|group| group.resolve(&outputs).is_err())
+    {
+        return Err(NoConnectedAssignments.into());
+    }
     ensure!(!outputs.is_empty(), "no enabled output");
-    let mut selection = choose(&requested, &previous, &outputs, verify_runnable);
-    let property_args = match property_arguments(&selection, &outputs) {
-        Ok(args) => args,
+    let prepare = |requested: &Config| {
+        let selection = select_layout(
+            requested,
+            &previous,
+            &outputs,
+            || {
+                if launching {
+                    playback::Capabilities::probe().map(|support| support.screen_span)
+                } else {
+                    Ok(true)
+                }
+            },
+            verify_runnable,
+        )?;
+        let properties = property_arguments(&selection, &outputs)?;
+        Ok::<_, anyhow::Error>((selection, properties))
+    };
+    let result = match prepare(&requested) {
+        Err(error) if expected.is_none() && requested.group.is_some() => {
+            eprintln!("wallpaperengine-start: display group inactive: {error:#}");
+            let mut independent = requested.clone();
+            independent.group = None;
+            prepare(&independent)
+        }
+        result => result,
+    };
+    let (selection, property_args) = match result {
+        Ok(plan) => plan,
         Err(error)
             if expected.is_none() && error.is::<PropertyPlanError>() && !previous.is_empty() =>
         {
@@ -799,8 +1026,7 @@ pub(crate) fn plan(expected: Option<&Config>, launching: bool) -> Result<LaunchP
             eprintln!(
                 "wallpaperengine-start: property conflict; using the revalidated last-safe assignments"
             );
-            selection = fallback;
-            args
+            (fallback, args)
         }
         Err(error) => return Err(error),
     };
@@ -809,9 +1035,9 @@ pub(crate) fn plan(expected: Option<&Config>, launching: bool) -> Result<LaunchP
         .projects
         .values()
         .any(|p| p.kind.eq_ignore_ascii_case("web"));
+    let layout_args = layout_arguments(&selection, &outputs)?;
     let Selection {
         selected,
-        paths,
         fallbacks,
         ..
     } = selection;
@@ -831,7 +1057,7 @@ pub(crate) fn plan(expected: Option<&Config>, launching: bool) -> Result<LaunchP
         outputs,
     };
     if let Some(expected) = expected {
-        plan.confirm_expected(expected)?;
+        plan.confirm_request(expected)?;
     }
     ensure!(
         !plan.selected.is_empty(),
@@ -840,16 +1066,7 @@ pub(crate) fn plan(expected: Option<&Config>, launching: bool) -> Result<LaunchP
     plan.args.push(compat::DEFAULT_RENDERER_PATH.into());
     plan.args.extend(playback::launch_arguments(launching)?);
     plan.args.extend(["--scaling".into(), "fill".into()]);
-    for (output, path) in paths {
-        plan.args.extend([
-            "--screen-root".into(),
-            output,
-            "--bg".into(),
-            path.to_string_lossy().into_owned(),
-            "--scaling".into(),
-            "fill".into(),
-        ]);
-    }
+    plan.args.extend(layout_args);
     plan.args.extend(property_args);
     Ok(plan)
 }
@@ -901,6 +1118,89 @@ mod tests {
             kind: "scene".into(),
             properties: Arc::new(serde_json::Value::Null),
         })
+    }
+
+    #[test]
+    fn grouped_launch_uses_the_exact_members_and_requires_span_support() {
+        let outputs: Vec<_> = ["THIRD", "SECOND", "FIRST"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| Output {
+                lifetime: Some(crate::backend::OutputLifetime {
+                    socket: (1, 2),
+                    global: i as u32,
+                }),
+                ..output(name, None)
+            })
+            .collect();
+        let mut requested = by_connector("THIRD", "789");
+        requested.group = Some(library::DisplayGroup {
+            mode: GroupMode::Span,
+            members: outputs[1..].iter().map(Output::key).collect(),
+            connector_identities: Default::default(),
+            assignment: entry("123"),
+        });
+        let previous = Config::default();
+        assert!(select_layout(&requested, &previous, &outputs, || Ok(false), at).is_err());
+        assert!(select_layout(&requested, &previous, &outputs[..2], || Ok(true), at).is_err());
+        let span = select_layout(&requested, &previous, &outputs, || Ok(true), at).unwrap();
+        assert_eq!(
+            layout_arguments(&span, &outputs).unwrap(),
+            [
+                "--screen-span",
+                "FIRST,SECOND",
+                "--bg",
+                "/fixture/123",
+                "--scaling",
+                "fill",
+                "--screen-root",
+                "THIRD",
+                "--bg",
+                "/fixture/789",
+                "--scaling",
+                "fill",
+            ]
+        );
+        requested.group.as_mut().unwrap().mode = GroupMode::Clone;
+        let clone = select_layout(
+            &requested,
+            &previous,
+            &outputs,
+            || panic!("clone needs no span probe"),
+            at,
+        )
+        .unwrap();
+        let args = layout_arguments(&clone, &outputs).unwrap();
+        assert_eq!(args.iter().filter(|arg| *arg == "--screen-root").count(), 3);
+        assert_eq!(args.iter().filter(|arg| *arg == "/fixture/123").count(), 2);
+    }
+
+    #[test]
+    fn promoting_a_group_preserves_a_connected_legacy_connector_backup() {
+        let mut display = output("DP-1", Some("Acme View 42"));
+        display.serial = "42".into();
+        let second = output("DP-2", None);
+        let mut selected = by_display("Acme View 42", "222");
+        selected.insert(&second, entry("222"));
+        selected.group = Some(library::DisplayGroup {
+            mode: GroupMode::Clone,
+            members: [display.key(), second.key()].into(),
+            connector_identities: Default::default(),
+            assignment: entry("222"),
+        });
+        let plan = LaunchPlan {
+            args: Vec::new(),
+            selected,
+            fallbacks: Config::default(),
+            #[cfg(target_os = "linux")]
+            has_web: false,
+            previous: by_connector("DP-1", "111"),
+            outputs: vec![display, second],
+        };
+        let last_safe = plan.last_safe();
+        assert_eq!(last_safe.outputs.get("DP-1"), Some(&entry("111")));
+        assert!(last_safe.displays.is_empty());
+        assert_eq!(last_safe.group, plan.selected.group);
     }
     #[cfg(target_os = "linux")]
     #[test]

@@ -15,6 +15,7 @@ use gpui_component::{
     tag::Tag,
     v_flex,
 };
+use wpe_gallery::library::{self, GroupMode};
 
 fn detail_row(name: &'static str, value: String) -> Div {
     h_flex()
@@ -26,41 +27,139 @@ fn detail_row(name: &'static str, value: String) -> Div {
 
 impl Gallery {
     fn output_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let output = self.outputs.get(self.output);
+        let output = self.selected_output();
         let gallery = cx.entity().downgrade();
-        let caption = output
-            .map(|o| o.label().to_owned())
-            .unwrap_or_else(|| "No connected outputs".into());
+        let caption = output.map(|o| o.label().to_owned()).unwrap_or_else(|| {
+            if self.output.is_some() {
+                "Display disconnected".into()
+            } else {
+                "No connected displays".into()
+            }
+        });
         Button::new("output")
             .small()
             .label(caption)
-            .tooltip("Target display")
+            .tooltip(if let (None, Some(key)) = (output, &self.output) {
+                format!("{} is disconnected", key.label())
+            } else {
+                "Display targets and profiles".into()
+            })
             .icon(IconName::PanelBottom)
-            .dropdown_caret(self.outputs.len() > 1)
-            .disabled(output.is_none())
+            .dropdown_caret(true)
+            .disabled(self.busy)
             .dropdown_menu_with_anchor(Corner::TopRight, move |mut menu, _, cx| {
                 if let Some(gallery) = gallery.upgrade() {
                     let state = gallery.read(cx);
                     menu = menu.action_context(state.focus.clone());
-                    for (i, output) in state.outputs.iter().enumerate() {
+                    for output in &state.outputs {
+                        let key = output.key();
+                        let selected = state.output.as_ref() == Some(&key);
+                        let snapshot = output.clone();
+                        let label = if output.label() == output.name {
+                            output.name.clone()
+                        } else {
+                            format!("{}   ·   {}", output.label(), output.name)
+                        };
                         let gallery = gallery.downgrade();
                         menu = menu.item(
                             PopupMenuItem::new(format!(
-                                "{}   ·   {}   ·   {} × {}",
-                                output.label(),
-                                output.name,
-                                output.width,
-                                output.height
+                                "{label}   ·   {} × {}",
+                                output.width, output.height
                             ))
-                            .checked(i == state.output)
+                            .checked(selected)
                             .on_click(move |_, window, cx| {
                                 _ = gallery.update(cx, |this, cx| {
-                                    this.output = i;
+                                    if this.outputs.contains(&snapshot) {
+                                        this.output = Some(key.clone());
+                                    }
                                     this.focus.focus(window);
                                     cx.notify();
                                 });
                             }),
                         );
+                    }
+                    if !state.outputs.is_empty() {
+                        menu = menu.separator();
+                    }
+                    for (mode, title) in [
+                        (None, "Independent"),
+                        (Some(GroupMode::Clone), "Clone across connected displays"),
+                        (Some(GroupMode::Span), "Span across connected displays"),
+                    ] {
+                        let gallery = gallery.downgrade();
+                        menu = menu.item(
+                            PopupMenuItem::new(title)
+                                .checked(mode == state.display_mode)
+                                .disabled(mode.is_some() && state.outputs.len() < 2)
+                                .on_click(move |_, window, cx| {
+                                    _ = gallery.update(cx, |this, cx| {
+                                        this.display_mode = mode;
+                                        this.focus.focus(window);
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                    if state.assignments.group.is_some() {
+                        let gallery = gallery.downgrade();
+                        menu = menu.item(
+                            PopupMenuItem::new("Restore independent assignments")
+                                .disabled(
+                                    !state
+                                        .outputs
+                                        .iter()
+                                        .any(|out| state.assignments.get(out).is_some()),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    _ = gallery.update(cx, |this, cx| {
+                                        this.focus.focus(window);
+                                        let snapshot = this.outputs.clone();
+                                        this.run_display_change(
+                                            move || {
+                                                crate::backend::Platform
+                                                    .restore_independent(&snapshot)
+                                            },
+                                            None,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                    let save = gallery.downgrade();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new("Save display profile…")
+                            .disabled(state.assignments.is_empty())
+                            .on_click(move |_, window, cx| {
+                                let save = save.clone();
+                                window.defer(cx, move |window, cx| {
+                                    _ = save.update(cx, |this, cx| {
+                                        this.open_display_profile_dialog(window, cx);
+                                    });
+                                });
+                            }),
+                    );
+                    match library::load_profiles(&state.env.assignments_path) {
+                        Ok(profiles) => {
+                            for name in profiles.into_keys() {
+                                let gallery = gallery.downgrade();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("Restore profile “{name}”"))
+                                        .disabled(state.outputs.is_empty())
+                                        .on_click(move |_, window, cx| {
+                                            _ = gallery.update(cx, |this, cx| {
+                                                this.focus.focus(window);
+                                                this.restore_display_profile(name.clone(), cx);
+                                            });
+                                        }),
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            menu = menu.item(
+                                PopupMenuItem::new("Display profiles unavailable").disabled(true),
+                            );
+                        }
                     }
                 }
                 menu
@@ -609,23 +708,24 @@ impl Gallery {
                         )
                     }),
             );
-        let shared = self.outputs.get(self.output).is_some_and(|target| {
-            self.outputs.iter().any(|output| {
-                output.name != target.name
-                    && self
-                        .assignments
-                        .get(output)
-                        .is_some_and(|assignment| assignment.wallpaper_id == item.id)
-                    && (item
-                        .properties
-                        .as_object()
-                        .is_some_and(|map| !map.is_empty())
-                        || self
+        let shared = self.display_mode.is_none()
+            && self.selected_output().is_some_and(|target| {
+                self.outputs.iter().any(|output| {
+                    output.name != target.name
+                        && self
                             .assignments
                             .get(output)
-                            .is_some_and(|a| !a.properties.is_empty()))
-            })
-        });
+                            .is_some_and(|assignment| assignment.wallpaper_id == item.id)
+                        && (item
+                            .properties
+                            .as_object()
+                            .is_some_and(|map| !map.is_empty())
+                            || self
+                                .assignments
+                                .get(output)
+                                .is_some_and(|a| !a.properties.is_empty()))
+                })
+            });
         let footer = v_flex()
             .flex_shrink_0()
             .px_5()
@@ -649,19 +749,41 @@ impl Gallery {
                     .primary()
                     .large()
                     .w_full()
-                    .icon(IconName::Check)
+                    .when(
+                        !self.busy
+                            && self.selected_output().is_some()
+                            && (self.display_mode.is_none() || self.outputs.len() >= 2),
+                        |button| button.icon(IconName::Check),
+                    )
                     .label(if self.busy {
                         "Applying…".to_owned()
+                    } else if self.display_mode.is_some() && self.outputs.len() < 2 {
+                        "Connect another display".to_owned()
                     } else {
-                        self.outputs.get(self.output).map_or_else(
-                            || "Apply wallpaper".into(),
-                            |o| format!("Apply to {}", o.label()),
+                        self.display_mode.map_or_else(
+                            || {
+                                self.selected_output().map_or_else(
+                                    || "Apply wallpaper".into(),
+                                    |o| format!("Apply to {}", o.label()),
+                                )
+                            },
+                            |mode| {
+                                format!(
+                                    "{} on {} displays",
+                                    match mode {
+                                        GroupMode::Clone => "Clone",
+                                        GroupMode::Span => "Span",
+                                    },
+                                    self.outputs.len()
+                                )
+                            },
                         )
                     })
                     .disabled(
                         self.busy
                             || !applicable
-                            || self.outputs.is_empty()
+                            || self.selected_output().is_none()
+                            || (self.display_mode.is_some() && self.outputs.len() < 2)
                             || self.properties_invalid(item),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),

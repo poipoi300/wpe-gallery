@@ -549,10 +549,7 @@ impl Render for Gallery {
                 cx.listener(|this, _: &Down, _, cx| this.move_selection(grid::Step::Down, cx)),
             )
             .on_action(cx.listener(|this, _: &NextOutput, _, cx| {
-                if !this.outputs.is_empty() {
-                    this.output = (this.output + 1) % this.outputs.len();
-                    cx.notify();
-                }
+                this.next_output(cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.focus_search(window, cx);

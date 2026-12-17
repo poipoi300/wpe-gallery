@@ -12,6 +12,50 @@ use gpui_component::{
 use std::{cell::RefCell, rc::Rc};
 
 impl Gallery {
+    pub(crate) fn open_display_profile_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Display profile name"));
+        let gallery = cx.entity().downgrade();
+        self.focus.focus(window);
+        let field = input.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let field = field.clone();
+            let gallery = gallery.clone();
+            dialog
+                .title("Save display profile")
+                .confirm()
+                .button_props(DialogButtonProps::default().ok_text("Save"))
+                .child(Input::new(&field))
+                .on_ok(move |_, _, cx| {
+                    let name = field.read(cx).value().trim().to_owned();
+                    if name.is_empty() {
+                        return false;
+                    }
+                    _ = gallery.update(cx, |this, cx| {
+                        let path = this.env.assignments_path.clone();
+                        let job = cx.background_executor().spawn(async move {
+                            wpe_gallery::library::save_profile(&path, &name)
+                                .map(|()| format!("Saved display profile {name}"))
+                                .unwrap_or_else(|error| format!("{error:#}"))
+                        });
+                        cx.spawn(async move |gallery, cx| {
+                            let status = job.await;
+                            _ = gallery.update(cx, |this, cx| {
+                                this.status = status;
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    });
+                    true
+                })
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+    }
+
     pub(crate) fn open_new_collection_dialog(
         &mut self,
         initial_id: Option<String>,

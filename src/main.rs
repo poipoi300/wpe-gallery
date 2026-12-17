@@ -21,7 +21,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use verification::Verification;
 
@@ -64,7 +64,8 @@ struct Gallery {
     items: Vec<library::Wallpaper>,
     skipped: Vec<library::Skipped>,
     outputs: Vec<backend::Output>,
-    output: usize,
+    output: Option<backend::OutputKey>,
+    display_mode: Option<library::GroupMode>,
     assignments: library::Config,
     property_editor: ui::PropertyEditor,
     prefs: Preferences,
@@ -207,7 +208,7 @@ impl Gallery {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with_env(
+        let gallery = Self::new_with_env(
             items,
             skipped,
             outputs,
@@ -215,7 +216,9 @@ impl Gallery {
             GalleryEnv::live(),
             window,
             cx,
-        )
+        );
+        gallery.watch_outputs(cx);
+        gallery
     }
 
     fn new_with_env(
@@ -241,7 +244,9 @@ impl Gallery {
         };
         let selected = initial
             .or_else(|| {
-                let id = &assignments.get(outputs.first()?)?.wallpaper_id;
+                let id = &assignments
+                    .active_assignment(outputs.first()?, &outputs)?
+                    .wallpaper_id;
                 items.iter().position(|i| &i.id == id)
             })
             .unwrap_or(0);
@@ -270,9 +275,10 @@ impl Gallery {
         let mut gallery = Self {
             items,
             skipped,
+            output: outputs.first().map(backend::Output::key),
             outputs,
             selected,
-            output: 0,
+            display_mode: assignments.group.as_ref().map(|group| group.mode),
             assignments,
             property_editor,
             sidebar_width: prefs.sidebar_width,
@@ -392,9 +398,54 @@ impl Gallery {
     }
 
     fn target_assignment(&self) -> Option<(&str, &str)> {
-        let output = self.outputs.get(self.output)?;
-        let assignment = self.assignments.get(output)?;
+        let output = self.selected_output()?;
+        let assignment = self.assignments.active_assignment(output, &self.outputs)?;
         Some((output.label(), &assignment.wallpaper_id))
+    }
+
+    fn selected_output(&self) -> Option<&backend::Output> {
+        let key = self.output.as_ref()?;
+        self.outputs.iter().find(|output| output.key() == *key)
+    }
+
+    fn next_output(&mut self, cx: &mut Context<Self>) {
+        if !self.outputs.is_empty() {
+            let next = self
+                .outputs
+                .iter()
+                .position(|o| Some(o.key()) == self.output)
+                .map_or(0, |index| (index + 1) % self.outputs.len());
+            self.output = Some(self.outputs[next].key());
+            cx.notify();
+        }
+    }
+
+    fn watch_outputs(&self, cx: &mut Context<Self>) {
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |gallery, cx| {
+            loop {
+                background.timer(Duration::from_secs(1)).await;
+                let outputs = background.spawn(async { backend::discover() }).await;
+                if gallery
+                    .update(cx, |this, cx| {
+                        if let Some(outputs) = outputs.filter(|outputs| outputs != &this.outputs) {
+                            if this.output.is_none() {
+                                this.output = outputs.first().map(backend::Output::key);
+                            }
+                            if this.status.starts_with("Applied to ") {
+                                this.status.clear();
+                            }
+                            this.outputs = outputs;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn can_apply(&self, index: usize) -> bool {
@@ -1113,11 +1164,16 @@ impl Gallery {
         let Some(selected) = self.selected_visible() else {
             return;
         };
-        let Some(output) = self.outputs.get(self.output) else {
-            self.status = "No connected output. Reopen after connecting a display.".into();
+        let Some(output) = self.selected_output() else {
+            self.status = "Select a connected display.".into();
             cx.notify();
             return;
         };
+        if self.display_mode.is_some() && self.outputs.len() < 2 {
+            self.status = "Connect at least two displays to clone or span.".into();
+            cx.notify();
+            return;
+        }
         let item = &self.items[selected];
         if let Some(reason) = &item.unsupported {
             self.status = format!("Apply unavailable: {reason}");
@@ -1139,15 +1195,40 @@ impl Gallery {
                 return;
             }
         };
-        let bg_id = id.clone();
+        let group = self.display_mode.map(|mode| (mode, self.outputs.clone()));
+        let wallpaper = id.clone();
+        self.run_display_change(
+            move || backend::Platform.apply(&output, group, &wallpaper, &values),
+            Some((id, saved_changes)),
+            cx,
+        );
+    }
+
+    fn restore_display_profile(&mut self, name: String, cx: &mut Context<Self>) {
+        let snapshot = self.outputs.clone();
+        self.run_display_change(
+            move || backend::Platform.restore_profile(&name, &snapshot),
+            None,
+            cx,
+        );
+    }
+
+    fn run_display_change(
+        &mut self,
+        apply: impl FnOnce() -> anyhow::Result<Vec<backend::Output>> + Send + 'static,
+        edited: Option<(String, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
-        self.status = "Applying wallpaper…".into();
+        self.status.clear();
         cx.notify();
         // Platform::apply re-verifies the whitelist and hash itself; the
         // gallery's status is only a hint and never authorizes Apply.
         let job = cx.background_executor().spawn(async move {
-            backend::Platform
-                .apply(&output, &bg_id, &values)
+            apply()
                 .map(|outputs| {
                     outputs
                         .iter()
@@ -1161,14 +1242,17 @@ impl Gallery {
             let result = job.await;
             _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                // Reload assignments so the UI reflects either the new assignment or a rollback.
                 this.assignments = Self::read_assignments_at(&this.env.assignments_path);
-                if result.is_err() {
-                    this.recheck_by_id(&id, cx);
+                if result.is_ok() {
+                    this.display_mode = this.assignments.group.as_ref().map(|group| group.mode);
+                } else if let Some((id, _)) = &edited {
+                    this.recheck_by_id(id, cx);
                 }
                 this.status = match result {
                     Ok(o) => format!("Applied to {o}"),
-                    Err(e) if saved_changes => format!("Properties saved. {e}"),
+                    Err(e) if edited.is_some_and(|(_, saved)| saved) => {
+                        format!("Properties saved. {e}")
+                    }
                     Err(e) => e,
                 };
                 cx.notify();
@@ -1448,6 +1532,7 @@ mod tests {
                     particles: true,
                     volume: true,
                     audio_processing: true,
+                    screen_span: true,
                 })
             }),
         }

@@ -28,6 +28,7 @@ use std::{
 
 /// How often a starting renderer's readiness file is checked.
 const POLL: Duration = Duration::from_millis(25);
+const TOPOLOGY_POLL: Duration = Duration::from_secs(1);
 /// Longest wait before the old renderer is replaced regardless. A renderer
 /// paused behind a fullscreen window never draws, so never becomes ready.
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -35,13 +36,26 @@ const READY_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(PartialEq)]
 enum Event {
     Reload,
+    TopologyChanged,
     Stop,
 }
 
 enum RendererExit {
     Current(ExitStatus),
     BeforePresenting(String),
+    TopologyChanged,
 }
+
+#[derive(Debug)]
+struct OutputTopologyChanged(anyhow::Error);
+
+impl std::fmt::Display for OutputTopologyChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for OutputTopologyChanged {}
 
 struct StatusReport {
     generation: u64,
@@ -176,6 +190,7 @@ where
     D: FnMut() -> RendererDiagnostic,
 {
     let mut current: Option<Instance> = None;
+    let mut retry_topology = false;
     let mut generation: u64 = 1;
     let request = take_request();
     let request_id = request.as_ref().map(|r| r.id.clone());
@@ -194,6 +209,9 @@ where
     ) {
         Ok(instance) => Some(instance),
         Err(error) => {
+            let waiting_for_displays =
+                request_id.is_none() && error.is::<super::NoConnectedAssignments>();
+            retry_topology = request_id.is_none() && error.is::<OutputTopologyChanged>();
             report(StatusReport {
                 generation,
                 request_id,
@@ -202,25 +220,31 @@ where
                 fallbacks: Config::default(),
                 message: Some(format!("{error:#}")),
             });
-            return Err(error);
+            if !waiting_for_displays && !retry_topology {
+                return Err(error);
+            }
+            None
         }
     };
     loop {
-        let events = wait(pending.as_ref().map(|_| POLL))?;
+        let timeout = pending
+            .as_ref()
+            .map(|_| POLL)
+            .or(retry_topology.then_some(TOPOLOGY_POLL));
+        let events = wait(timeout)?;
         if events.contains(&Event::Stop) {
             return Ok(());
         }
         // Settle first, so a replacement that is already presenting is kept
         // rather than discarded by a newer request.
-        let reload = events.contains(&Event::Reload);
+        let explicit_reload = events.contains(&Event::Reload);
+        let retry_due = std::mem::take(&mut retry_topology);
+        let reload = explicit_reload || retry_due || events.contains(&Event::TopologyChanged);
         if let Some(exit) = settle(&mut current, &mut pending, &mut report, &mut diagnose)? {
-            if !reload {
-                return match exit {
-                    RendererExit::Current(status) => finished(status),
-                    RendererExit::BeforePresenting(message) => bail!("{message}"),
-                };
-            }
             match exit {
+                RendererExit::TopologyChanged => retry_topology = true,
+                RendererExit::Current(status) if !reload => return finished(status),
+                RendererExit::BeforePresenting(message) if !reload => bail!("{message}"),
                 RendererExit::Current(status) => eprintln!(
                     "wallpaperengine-start: renderer exited ({status}); starting the requested one"
                 ),
@@ -232,9 +256,19 @@ where
         if reload {
             // A newer request supersedes a renderer still starting.
             drop(pending.take());
+            retry_topology = false;
             generation += 1;
-            let request = take_request();
+            let request = explicit_reload
+                .then(&mut take_request)
+                .flatten()
+                .filter(|request| {
+                    current
+                        .as_ref()
+                        .and_then(|shown| shown.request_id.as_deref())
+                        != Some(&request.id)
+                });
             let request_id = request.as_ref().map(|r| r.id.clone());
+            let keep_on_failure = request.is_some();
             report(StatusReport {
                 generation,
                 request_id: request_id.clone(),
@@ -250,9 +284,15 @@ where
             ) {
                 Ok(instance) => Some(instance),
                 Err(error) => {
+                    let waiting_for_displays =
+                        request_id.is_none() && error.is::<super::NoConnectedAssignments>();
+                    retry_topology = request_id.is_none() && error.is::<OutputTopologyChanged>();
                     // A process-wide conflict (for example, after reconnecting a
                     // display) cannot be repaired by killing a presenting renderer.
-                    let keep_current = error.is::<super::PropertyPlanError>() && current.is_some();
+                    let keep_current = current.is_some()
+                        && (keep_on_failure
+                            || retry_topology
+                            || error.is::<super::PropertyPlanError>());
                     let (presented, fallbacks) = current
                         .as_ref()
                         .filter(|_| keep_current)
@@ -266,7 +306,9 @@ where
                         fallbacks,
                         message: Some(format!("{error:#}")),
                     });
-                    if !keep_current {
+                    if waiting_for_displays {
+                        current = None;
+                    } else if !keep_current && !retry_topology {
                         return Err(error);
                     }
                     eprintln!("wallpaperengine-start: {error:#}");
@@ -313,57 +355,49 @@ where
     let Some(next) = pending.as_mut() else {
         return Ok(None);
     };
-    if let Some(status) = next.child.try_wait()? {
-        let generation = next.generation;
-        let request_id = next.request_id.clone();
-        let has_web = next.has_web;
-        *pending = None;
-        let Some(active) = current.as_ref() else {
-            let message = before_presenting_message(status, has_web, false, diagnose);
-            report(StatusReport {
-                generation,
-                request_id,
-                state: SupervisorState::Failed,
-                presented: Config::default(),
-                fallbacks: Config::default(),
-                message: Some(message.clone()),
-            });
-            return Ok(Some(RendererExit::BeforePresenting(message)));
-        };
-        let message = before_presenting_message(status, has_web, true, diagnose);
-        eprintln!("wallpaperengine-start: {message}");
-        report(StatusReport {
-            generation,
-            request_id,
-            state: SupervisorState::Failed,
-            presented: active.presented.clone(),
-            fallbacks: active.fallbacks.clone(),
-            message: Some(message),
-        });
-        return Ok(None);
-    }
+    let exited = next.child.try_wait()?;
     let ready = next.ready.exists();
-    if !ready && next.started.elapsed() < READY_TIMEOUT {
+    if exited.is_none() && !ready && next.started.elapsed() < READY_TIMEOUT {
         return Ok(None);
     }
     let require_readiness = next.require_readiness
-        || current
-            .as_ref()
-            .is_some_and(|active| active.presented.has_properties());
-    let failure = if ready {
-        next.validate_ready
-            .take()
-            .and_then(|validate| validate().err().map(|e| format!("{e:#}")))
-    } else if require_readiness {
-        Some(format!(
+        || current.as_ref().is_some_and(|active| {
+            active.presented.has_properties() || active.presented.group.is_some()
+        });
+    let failure = if let Some(status) = exited {
+        let topology_error = if next.request_id.is_none() {
+            next.validate_ready
+                .take()
+                .and_then(|validate| validate().err())
+                .filter(|error| error.is::<OutputTopologyChanged>())
+        } else {
+            None
+        };
+        Some(topology_error.unwrap_or_else(|| {
+            anyhow::anyhow!(before_presenting_message(
+                status,
+                next.has_web,
+                current.is_some(),
+                diagnose,
+            ))
+        }))
+    } else if !ready && require_readiness {
+        Some(anyhow::anyhow!(
             "The replacement renderer did not become ready within {READY_TIMEOUT:?}."
         ))
     } else {
-        None
+        next.validate_ready
+            .take()
+            .and_then(|validate| validate().err())
     };
-    if let Some(mut message) = failure {
-        if current.is_some() {
+    if let Some(error) = failure {
+        let topology_changed = next.request_id.is_none() && error.is::<OutputTopologyChanged>();
+        let mut message = format!("{error:#}");
+        if current.is_some() && (exited.is_none() || topology_changed) {
             message.push_str(" The previous wallpaper is still running.");
+        }
+        if current.is_some() {
+            eprintln!("wallpaperengine-start: {message}");
         }
         let generation = next.generation;
         let request_id = next.request_id.clone();
@@ -380,9 +414,13 @@ where
             fallbacks,
             message: Some(message.clone()),
         });
-        return Ok(current
-            .is_none()
-            .then_some(RendererExit::BeforePresenting(message)));
+        return Ok(if topology_changed {
+            Some(RendererExit::TopologyChanged)
+        } else {
+            current
+                .is_none()
+                .then_some(RendererExit::BeforePresenting(message))
+        });
     }
     if !ready {
         eprintln!(
@@ -478,6 +516,18 @@ fn timespec(d: Duration) -> libc::timespec {
     }
 }
 
+fn validate_replacement(
+    targets: &[crate::backend::Output],
+    discover: impl FnOnce() -> Option<Vec<crate::backend::Output>>,
+) -> Result<()> {
+    let check = || {
+        let outputs =
+            discover().context("Cannot confirm that the displays are still connected.")?;
+        crate::backend::confirm_endpoints(targets, &outputs)
+    };
+    check().map_err(|error| OutputTopologyChanged(error).into())
+}
+
 /// Verifies the assignments and starts a renderer that reports readiness.
 fn spawn_renderer(
     dir: &Path,
@@ -485,12 +535,15 @@ fn spawn_renderer(
     request_id: Option<String>,
     expected: Option<ExpectedApply>,
 ) -> Result<Instance> {
-    let plan = super::plan(expected.as_ref().map(|request| &request.assignments), true)?;
-    let require_readiness = plan.selected.has_properties()
-        || expected
-            .as_ref()
-            .is_some_and(|request| request.require_readiness);
-    let targets = (expected.is_some() || require_readiness).then(|| plan.targets());
+    let plan = super::plan(expected.as_ref(), true)?;
+    let require_readiness =
+        expected.is_some() || plan.selected.group.is_some() || plan.selected.has_properties();
+    let selected_targets = plan.targets();
+    let targets = (require_readiness
+        || selected_targets
+            .iter()
+            .all(|output| output.lifetime.is_some()))
+    .then_some(selected_targets);
 
     // BMP: the cheapest format to write for a one-off full-output capture.
     let ready = dir.join(format!("ready-{generation}.bmp"));
@@ -500,10 +553,28 @@ fn spawn_renderer(
         .arg("--screenshot")
         .arg(&ready)
         .args(["--screenshot-delay", "5"]);
-    let presented = plan.selected.clone();
+    let mut presented = plan.selected.clone();
+    if let Some(expected) = &expected {
+        // Planning accepted these snapshots after normalizing their values
+        // for the renderer. Acknowledge the snapshots that Apply submitted.
+        for target in &expected.targets {
+            if let Some(assignment) = expected.assignments.effective(target) {
+                presented.insert(target, assignment.clone());
+            }
+        }
+        anyhow::ensure!(
+            serde_json::to_vec(&presented)?.len() + serde_json::to_vec(&plan.fallbacks)?.len()
+                <= 224 * 1024,
+            "Combined wallpaper assignments are too large."
+        );
+    }
     let fallbacks = plan.fallbacks.clone();
     let has_web = plan.has_web;
     let on_promote: PromoteHook = Box::new(move || plan.record_last_safe());
+    let candidate_id = request_id.clone();
+    if let Some(targets) = &targets {
+        validate_replacement(targets, crate::backend::discover)?;
+    }
     let mut instance = Instance::spawn(
         generation,
         request_id,
@@ -517,16 +588,18 @@ fn spawn_renderer(
     instance.require_readiness = require_readiness;
     if let Some(targets) = targets {
         instance.validate_ready = Some(Box::new(move || {
-            let outputs = crate::backend::discover()
-                .context("Cannot confirm that the displays are still connected.")?;
-            for target in targets {
+            if let Some(expected) = expected {
+                let _lock = crate::library::lock_config(&crate::library::config_path())?;
                 anyhow::ensure!(
-                    outputs
-                        .iter()
-                        .any(|o| o.name == target.name && o.identity == target.identity),
-                    "Display {} changed before the replacement renderer became ready.",
-                    target.label()
+                    super::read_apply_request()
+                        .is_some_and(|request| Some(request.id) == candidate_id),
+                    "The Apply request expired before the replacement renderer became ready."
                 );
+                expected.validate_config()?;
+                validate_replacement(&targets, crate::backend::discover)?;
+                crate::library::write_config(&expected.config_path, &expected.assignments)?;
+            } else {
+                validate_replacement(&targets, crate::backend::discover)?;
             }
             Ok(())
         }));
@@ -546,12 +619,31 @@ pub fn launch() -> Result<()> {
         .tempdir_in(base)
         .context("create readiness directory")?;
     let process = super::current_process_id();
+    let mut observed_outputs = crate::backend::discover();
+    let mut next_topology_poll = Instant::now() + TOPOLOGY_POLL;
     let result = run(
-        super::take_apply_request,
+        || {
+            super::read_apply_request()
+                .filter(|request| super::read_apply_result(&request.id).is_none())
+        },
         |generation, request_id, expected| {
             spawn_renderer(dir.path(), generation, request_id, expected)
         },
-        |timeout| signals.wait(timeout),
+        |timeout| {
+            let idle = || next_topology_poll.saturating_duration_since(Instant::now());
+            let mut events = signals.wait(Some(timeout.unwrap_or_else(idle)))?;
+            if timeout.is_none() && events.is_empty() && Instant::now() >= next_topology_poll {
+                if super::read_apply_request().is_none() {
+                    let outputs = crate::backend::discover();
+                    if observed_outputs != outputs {
+                        observed_outputs = outputs;
+                        events.push(Event::TopologyChanged);
+                    }
+                }
+                next_topology_poll = Instant::now() + TOPOLOGY_POLL;
+            }
+            Ok(events)
+        },
         |report| {
             let status = SupervisorStatus {
                 process,
@@ -581,6 +673,34 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+
+    #[test]
+    fn readiness_rejects_a_connector_replaced_after_spawn() {
+        use crate::backend::{Output, OutputLifetime};
+
+        let target = Output {
+            name: "HEADLESS-2".into(),
+            lifetime: Some(OutputLifetime {
+                socket: (1, 2),
+                global: 1,
+            }),
+            ..Default::default()
+        };
+        let mut connected = target.clone();
+        assert!(
+            validate_replacement(std::slice::from_ref(&target), || Some(vec![
+                connected.clone()
+            ]))
+            .is_ok()
+        );
+        connected.lifetime.as_mut().unwrap().global += 1;
+        let error = validate_replacement(&[target], || Some(vec![connected])).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("HEADLESS-2 disconnected or changed")
+        );
+    }
 
     fn ok_diagnostic() -> RendererDiagnostic {
         RendererDiagnostic {
