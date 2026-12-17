@@ -34,6 +34,8 @@ pub struct Preferences {
     pub sidebar_width: f32,
     pub sort_key: SortKey,
     pub sort_descending: bool,
+    /// Program and arguments that open local project files; see `editor::parse`.
+    pub editor_command: String,
 }
 
 pub const MIN_SIDEBAR: f32 = 268.;
@@ -47,6 +49,7 @@ impl Default for Preferences {
             sidebar_width: 344.,
             sort_key: SortKey::Title,
             sort_descending: false,
+            editor_command: "xdg-open".into(),
         }
     }
 }
@@ -107,6 +110,7 @@ mod tests {
             sidebar_width: 416.,
             sort_key: SortKey::Size,
             sort_descending: true,
+            editor_command: "'/opt/My Editor/run' --new-window".into(),
         };
         Preferences::update(&path, |p| p.thumbnail_size = prefs.thumbnail_size).unwrap();
         Preferences::update(&path, |p| p.artwork_lighting = prefs.artwork_lighting).unwrap();
@@ -117,6 +121,7 @@ mod tests {
             p.sort_descending = prefs.sort_descending;
         })
         .unwrap();
+        Preferences::update(&path, |p| p.editor_command = prefs.editor_command.clone()).unwrap();
         assert_eq!(Preferences::read(&path).unwrap(), prefs);
         fs::write(&path, br#"{"sidebar_width":9999}"#).unwrap();
         assert_eq!(

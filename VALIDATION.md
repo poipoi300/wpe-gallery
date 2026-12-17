@@ -378,6 +378,71 @@ settings.
   saved metadata appeared after restart. The whitelist and wallpaper assignments
   were untouched.
 
+## Issue #7 assets, external editor and web template
+
+- Offline Rust tests in `tests/project_assets.rs` cover:
+  - listing files with their types, sizes and Main/Preview roles
+  - adding copies and refusing name collisions (including case-only ones),
+    links, hard links, FIFOs, folders and non-portable names
+  - replacing a file only if it still matches the listing and keeps its
+    extension
+  - refusing to remove the main file or a scene's package; removing the
+    preview clears its manifest field byte-for-byte
+  - setting an image preview, including repairing a draft whose preview was
+    deleted outside the app
+  - refusing changes while Workshop fields are present
+  - unreferenced-file hints for image, web and scene drafts
+  - a scene package that is replaced must still contain its entry
+  - the web template validates, exports and re-imports
+  - no staging folder is left behind
+- An earlier build leaked its `.incoming-` staging folder: the folder was
+  addressed through a `/proc/self/fd` path whose descriptor had closed. The
+  listing test caught it, and the parent descriptor now outlives the folder.
+- `tests/editor.rs` runs stub scripts through `/bin/sh` and covers:
+  - exact argument passing for a target containing spaces, `$HOME`, `;`, `*`,
+    quotes, a backslash and a newline
+  - a non-zero exit after a megabyte of standard error, reporting its last
+    lines
+  - standard error that is a file, never a pipe
+  - a missing program
+  - a long-running editor left in its own process group
+
+  Unit tests cover the command parser and the xdg-open exit-code messages.
+- GPUI tests drive the dialog with temporary stores and preferences:
+  - opening a file with the saved command
+  - a missing program and a failing tool's output in the status line
+  - add, set preview and confirmed remove
+  - the web template
+  - refusing an invalid editor command
+- An offline replay of `tests/gui_local_projects.json` caught a real problem.
+  After **Add file**, focus fell on the now-disabled button. Review found the
+  same after Set as preview, Remove and Keep file. Focus now returns to the
+  path field after every file action, and the trace shows no step without
+  focus. The replay drives the whole gallery with key-down and key-up events.
+  As on Linux, named keys carry no text, and text steps are inserted directly.
+  It creates a web draft and opens its folder and `index.html`. It adds a file
+  and makes it the preview, validates and exports. It adds a second file with
+  Enter, cancels its removal with Escape, then removes it. Last, it saves a
+  missing program as the editor and checks the failure.
+- Review measured the first reference scan at 417 s for a debug-build web
+  draft with 2,000 files and a 4 MiB script, all while holding the project
+  lock. Each text file is now split once into name tokens. The same draft
+  lists in about a second, and a regression test covers it. Review also found
+  two problems: replacing a file with an empty one trusted the listing's roles
+  rather than the manifest, and one editor lock link hid every other file.
+  Both now have tests.
+- Review found that a stderr pipe would kill a tool that outlives the gallery
+  with SIGPIPE on its next error message. The tool now writes its errors to
+  an unlinked temporary file.
+- `tests/gui_local_projects.py` types the same plan into a private headless
+  Sway session through a virtual keyboard (`tests/wayland/keyboard-device.c`).
+  It uses a stub `xdg-open` on `PATH`, scratch XDG folders and no D-Bus
+  session, and checks the same on-disk results plus the logged launch failure.
+  It needs a compositor and does not run in `cargo test`. Each step that
+  changes files waits for its result on disk before the next keys: with fixed
+  pauses alone, an fsync slowed by other disk writes let keys land while the
+  dialog was busy, and the run failed.
+
 ## Issue #8 renderer compatibility
 
 These probes used stock Arch Linux `linux-wallpaperengine-git r643.a0ddce58-2`
