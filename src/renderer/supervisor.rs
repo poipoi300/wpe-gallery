@@ -3,14 +3,18 @@
 //! The launcher stays the unit's main process and owns one renderer at a time.
 //! SIGHUP (`systemctl reload`) re-verifies the assignments and starts a second
 //! renderer; the old one is killed only once the new one has presented frames,
-//! so the desktop never falls back to the bare background between wallpapers.
-//! Wayland compositors (niri, wlroots) stack a newer layer surface above an
+//! so on Wayland the desktop never falls back to the bare background between
+//! wallpapers. Wayland compositors (niri, wlroots) stack a newer layer surface above an
 //! older one in the same layer, so the new wallpaper covers the old as soon as
-//! it maps and killing the old one is invisible.
+//! it maps and killing the old one is invisible. On X11 the renderer paints a
+//! root-sized pixmap and points the root background at it when it starts, so
+//! the root shows black while a replacement loads, and a replacement that fails
+//! leaves the root on its dead pixmap; the supervisor then points the root back
+//! at the surviving renderer's pixmap.
 //!
 //! Readiness comes from the renderer's own `--screenshot`: it captures after
 //! `--screenshot-delay` (at most 5) Wayland dispatch rounds, which only happen
-//! once the compositor answers the first frames. Measured under headless sway
+//! once the compositor answers the first frames (rendered frames on X11). Measured under headless sway
 //! and nested niri, the file appears 150-180 ms after the first visible frame.
 use super::{
     ApplyRequest, ExpectedApply, SupervisorState, SupervisorStatus,
@@ -67,6 +71,8 @@ struct StatusReport {
 }
 
 type PromoteHook = Box<dyn FnOnce() -> Result<()>>;
+/// Called with the surviving and the abandoned renderer's process IDs.
+type RestoreHook = Box<dyn FnOnce(u32, u32) -> Result<()>>;
 
 /// A running renderer. Dropping it kills and reaps the process, so no exit
 /// path of the supervisor can leave an orphaned renderer holding GPU memory.
@@ -83,6 +89,8 @@ struct Instance {
     validate_ready: Option<PromoteHook>,
     /// Runs once the renderer has presented and replaced the previous one.
     on_promote: Option<PromoteHook>,
+    /// Runs when this renderer fails after reaping it, while the previous one survives.
+    restore_on_failure: Option<RestoreHook>,
 }
 
 impl Instance {
@@ -132,6 +140,7 @@ impl Instance {
             require_readiness: false,
             validate_ready: None,
             on_promote,
+            restore_on_failure: None,
         })
     }
 }
@@ -257,7 +266,7 @@ where
         }
         if reload {
             // A newer request supersedes a renderer still starting.
-            drop(pending.take());
+            abandon(&mut pending, &current);
             retry_topology = false;
             generation += 1;
             let request = explicit_reload
@@ -320,6 +329,20 @@ where
                 }
             };
         }
+    }
+}
+
+/// Kills and reaps an unpromoted replacement, then lets the surviving renderer show again.
+fn abandon(pending: &mut Option<Instance>, current: &Option<Instance>) {
+    let restore = pending
+        .as_mut()
+        .and_then(|next| Some((next.restore_on_failure.take()?, next.child.id())));
+    *pending = None;
+    if let Some(survivor) = current
+        && let Some((restore, abandoned)) = restore
+        && let Err(e) = restore(survivor.child.id(), abandoned)
+    {
+        eprintln!("wallpaperengine-start: cannot show the previous wallpaper again: {e:#}");
     }
 }
 
@@ -405,7 +428,7 @@ where
         }
         let generation = next.generation;
         let request_id = next.request_id.clone();
-        *pending = None;
+        abandon(pending, current);
         let (presented, fallbacks) = current
             .as_ref()
             .map(|instance| (instance.presented.clone(), instance.fallbacks.clone()))
@@ -579,6 +602,9 @@ fn spawn_renderer(
     if let Some(targets) = &targets {
         validate_replacement(targets, crate::backend::discover)?;
     }
+    // Read before the replacement starts and repoints the root background.
+    let previous_background =
+        crate::backend::session_is_x11().then(crate::backend::root_background);
     let mut instance = Instance::spawn(
         generation,
         request_id,
@@ -590,6 +616,11 @@ fn spawn_renderer(
         Some(on_promote),
     )?;
     instance.require_readiness = require_readiness;
+    if let Some(before) = previous_background {
+        instance.restore_on_failure = Some(Box::new(move |survivor, abandoned| {
+            crate::backend::restore_root_background(survivor, abandoned, before)
+        }));
+    }
     if let Some(targets) = targets {
         instance.validate_ready = Some(Box::new(move || {
             if let Some(expected) = expected {
@@ -687,6 +718,7 @@ mod tests {
             lifetime: Some(OutputLifetime {
                 socket: (1, 2),
                 global: 1,
+                x11: None,
             }),
             ..Default::default()
         };
@@ -950,6 +982,62 @@ mod tests {
         );
         let p = pid(d, 1).unwrap();
         wait_for(|| !alive(p));
+    }
+
+    #[test]
+    fn abandoned_replacements_let_the_surviving_renderer_show_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let restored = Rc::new(RefCell::new(Vec::new()));
+        let seen = restored.clone();
+        let mut step = 0;
+        run(
+            || None,
+            |generation, request_id, _| {
+                let mut instance = match generation {
+                    2 => fake(d, 2, request_id, "0", Some(3), None),
+                    3 => fake(d, 3, request_id, "30", None, None),
+                    _ => fake(d, generation, request_id, "0", None, None),
+                }?;
+                let restored = restored.clone();
+                let dir = d.to_owned();
+                instance.restore_on_failure = Some(Box::new(move |survivor, abandoned| {
+                    // The abandoned renderer is gone before the root is repointed.
+                    assert_eq!(pid(&dir, generation), Some(abandoned as i32));
+                    assert!(!alive(abandoned as i32));
+                    assert_eq!(pid(&dir, 1), Some(survivor as i32));
+                    restored.borrow_mut().push(generation);
+                    Ok(())
+                }));
+                Ok(instance)
+            },
+            poll(|| {
+                let reload = match step {
+                    // Generation 2 exits before presenting.
+                    0 => promoted(d, 1),
+                    // Generation 3 is superseded while it starts.
+                    1 => seen.borrow().contains(&2),
+                    2 => pid(d, 3).is_some(),
+                    _ => {
+                        return if promoted(d, 4) {
+                            vec![Event::Stop]
+                        } else {
+                            vec![]
+                        };
+                    }
+                };
+                if reload {
+                    step += 1;
+                    vec![Event::Reload]
+                } else {
+                    vec![]
+                }
+            }),
+            |_| {},
+            ok_diagnostic,
+        )
+        .unwrap();
+        assert_eq!(*restored.borrow(), vec![2, 3]);
     }
 
     #[test]

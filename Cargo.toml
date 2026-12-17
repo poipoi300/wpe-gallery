@@ -46,6 +46,8 @@ blade-graphics = { path = "vendor/blade-graphics" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
+# X11 sessions: RandR output enumeration (already built for GPUI's X11 backend).
+x11rb = { version = "0.13", features = ["randr", "res"] }
 
 [dependencies.sha2]
 version = "0.10"
