@@ -146,6 +146,7 @@ pub struct Capabilities {
     pub particles: bool,
     pub volume: bool,
     pub audio_processing: bool,
+    pub screen_span: bool,
 }
 
 impl Capabilities {
@@ -170,6 +171,7 @@ impl Capabilities {
             particles: options.contains(&PARTICLES),
             volume: options.contains(&VOLUME),
             audio_processing: options.contains(&AUDIO_PROCESSING),
+            screen_span: options.contains(&"--screen-span"),
         }
     }
 
@@ -297,6 +299,7 @@ fn resolve_arguments(
             particles: true,
             volume: true,
             audio_processing: true,
+            screen_span: false,
         }
     };
     settings.arguments(inherited_fps, capabilities)

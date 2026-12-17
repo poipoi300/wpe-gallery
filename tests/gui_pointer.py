@@ -38,7 +38,24 @@ for id, title, verdict in [("1001", "A safe fixture", "safe"),
 (config / "wpe-gallery").mkdir(parents=True)
 (config / "wpe-gallery/whitelist.json").write_text(json.dumps(reviews))
 mock = artifact / "bin"; mock.mkdir()
-(mock / "systemctl").write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "' + str(artifact / "systemctl.log") + '"\n')
+runtime_state = runtime / "wpe-gallery"
+assert not (runtime_state / "supervisor.json").exists(), "Use a fresh test runtime"
+(mock / "systemctl").write_text(f"""#!/usr/bin/python3
+import json, os, pathlib, sys
+with open({str(artifact / "systemctl.log")!r}, "a") as log:
+    print(" ".join(sys.argv[1:]), file=log)
+runtime = pathlib.Path(os.environ["XDG_RUNTIME_DIR"]) / "wpe-gallery"
+request = json.loads((runtime / "request.json").read_text())
+assignments = request["expected"]["assignments"]
+config = pathlib.Path(os.environ["XDG_CONFIG_HOME"]) / "linux-wallpaperengine/assignments.json"
+config.write_text(json.dumps(assignments))
+status = runtime / "supervisor.tmp"
+status.write_text(json.dumps(dict(
+    process=request["expected"]["owner"], generation=1, request_id=request["id"],
+    state="presenting", presented=assignments,
+)))
+status.replace(runtime / "supervisor.json")
+""")
 (mock / "systemctl").chmod(0o755)
 env.update(HOME=str(home), XDG_CONFIG_HOME=str(config), PATH=str(mock)+":"+env["PATH"], PULSE_SINK="wpe-tests-no-real-audio")
 env.pop("NIRI_SOCKET", None); env.pop("DISPLAY", None)
@@ -85,16 +102,18 @@ try:
     capture("assigned.png")
     # The selection stays on item B while Apply adds its target-display badge.
     with Image.open(artifact / "selected-by-pointer.png") as before, Image.open(artifact / "assigned.png") as after:
-        badge = tuple(int(v * out["scale"]) for v in (340, 185, 455, 216))
-        assert ImageChops.difference(before.crop(badge), after.crop(badge)).getbbox(), "Missing assignment badge"
+        badge = tuple(int(v * out["scale"]) for v in (340, 218, 490, 247))
+        assert ImageChops.difference(
+            before.crop(badge).convert("RGB"), after.crop(badge).convert("RGB")
+        ).getbbox(), "Missing assignment badge"
     # Title click selects the first safe item.
     click(100, 238)
     click(3900, APPLY_Y)
     assert json.loads(assignment.read_text())["outputs"]["HEADLESS-1"]["wallpaper_id"] == "1001"
     # Turn off safe-only and select blocked/unreviewed/changed fixtures. Enter
     # isn't needed: even clicking the disabled Apply area must not restart.
-    click(4064, 26)
-    click(3856, 212)
+    click(4064, 52)
+    click(3856, 240)
     click(3760, 500)
     capture("all-verdicts.png")
     count = len((artifact / "systemctl.log").read_text().splitlines())
@@ -104,9 +123,9 @@ try:
             click(3900, y)
         assert len((artifact / "systemctl.log").read_text().splitlines()) == count
     # Change both preferences, close the gear and drag the Kit splitter.
-    click(4064, 26)
-    click(3990, 140)
-    click(3856, 172)
+    click(4064, 52)
+    click(3990, 168)
+    click(3856, 200)
     click(3760, 500)
     prefs = config / "wpe-gallery/preferences.json"
     saved = json.loads(prefs.read_text())
@@ -117,5 +136,14 @@ try:
     print("PASS: fractional-scale tile selection, target badge, Apply, safety, gear preferences and sidebar drag")
     print("Evidence:", artifact)
 finally:
-    app.terminate(); pointer.terminate()
-    app.wait(timeout=5); pointer.wait(timeout=5)
+    try:
+        for process in (app, pointer):
+            process.terminate()
+        for process in (app, pointer):
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+    finally:
+        (runtime_state / "supervisor.json").unlink(missing_ok=True)

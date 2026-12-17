@@ -4,7 +4,7 @@ use crate::{
     renderer::{self, ExpectedApply, ProcessId, SupervisorState, SupervisorStatus},
 };
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY_ACK_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bounded handoff window while a restarted supervisor replaces an exiting one.
 const RESTART_HANDOFF: Duration = Duration::from_secs(5);
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
     /// Connector name (`DP-3`); compositors may renumber it across boots and driver updates.
     pub name: String,
@@ -27,8 +27,56 @@ pub struct Output {
     pub serial: String,
     pub width: i32,
     pub height: i32,
+    /// The wl_output global scoped to this compositor socket, used only during Apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<OutputLifetime>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputLifetime {
+    pub(crate) socket: (u64, u64),
+    pub(crate) global: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputKey {
+    Display(String),
+    Connector(String),
+}
+
+impl OutputKey {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Display(value) | Self::Connector(value) => value,
+        }
+    }
+
+    pub fn matches(&self, output: &Output) -> bool {
+        match self {
+            Self::Display(_) => self == &output.key(),
+            Self::Connector(name) => name == &output.name,
+        }
+    }
 }
 impl Output {
+    pub fn key(&self) -> OutputKey {
+        if !self.serial.trim().is_empty()
+            && self.serial.trim() != "Unknown"
+            && let Some(identity) = &self.identity
+        {
+            return OutputKey::Display(identity.clone());
+        }
+        OutputKey::Connector(self.name.clone())
+    }
+
+    pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
+        self.lifetime.is_some()
+            && self.lifetime == other.lifetime
+            && self.name == other.name
+            && self.identity == other.identity
+    }
+
     /// Short display name for the UI: the model, or the connector when the display reports none
     /// (wlroots compositors send the placeholder "Unknown").
     pub fn label(&self) -> &str {
@@ -65,6 +113,9 @@ fn niri_outputs() -> Option<Vec<Output>> {
         .args(["msg", "--json", "outputs"])
         .output()
         .ok()?;
+    if !result.status.success() {
+        return None;
+    }
     let Ok(serde_json::Value::Object(values)) = serde_json::from_slice(&result.stdout) else {
         return None;
     };
@@ -87,12 +138,6 @@ fn niri_outputs() -> Option<Vec<Output>> {
         .collect();
     Some(outputs)
 }
-#[derive(Debug, PartialEq, Eq)]
-enum WaitOutcome {
-    Presented(SupervisorStatus),
-    Failed { message: String, rollback: bool },
-}
-
 fn wait_for_supervisor<R, A>(
     before: Option<ProcessId>,
     request_id: &str,
@@ -100,7 +145,7 @@ fn wait_for_supervisor<R, A>(
     restart_handoff: Duration,
     mut read: R,
     mut alive: A,
-) -> WaitOutcome
+) -> std::result::Result<SupervisorStatus, String>
 where
     R: FnMut() -> Option<SupervisorStatus>,
     A: FnMut(ProcessId) -> bool,
@@ -114,11 +159,8 @@ where
     let busy_ack_deadline = Instant::now() + BUSY_ACK_TIMEOUT.max(ack_timeout);
     let mut handoff_deadline: Option<Instant> = None;
     let finish_if_terminal = |status: SupervisorStatus, default_msg: &str| match status.state {
-        SupervisorState::Presenting => Some(WaitOutcome::Presented(status)),
-        SupervisorState::Failed => Some(WaitOutcome::Failed {
-            message: status.message.unwrap_or_else(|| default_msg.into()),
-            rollback: true,
-        }),
+        SupervisorState::Presenting => Some(Ok(status)),
+        SupervisorState::Failed => Some(Err(status.message.unwrap_or_else(|| default_msg.into()))),
         SupervisorState::Starting => None,
     };
     loop {
@@ -136,16 +178,10 @@ where
                 }
             } else if let Some(acked_gen) = acknowledged {
                 if status.process == watched && status.generation > acked_gen {
-                    return WaitOutcome::Failed {
-                        message: "Apply was superseded by another reload.".into(),
-                        rollback: false,
-                    };
+                    return Err("Apply was superseded by another reload.".into());
                 }
                 if status.process != watched {
-                    return WaitOutcome::Failed {
-                        message: "Wallpaper renderer service restarted before presenting.".into(),
-                        rollback: status.request_id.is_none(),
-                    };
+                    return Err("Wallpaper renderer service restarted before presenting.".into());
                 }
             } else if status.process != watched && alive(status.process) {
                 watched = status.process;
@@ -183,19 +219,13 @@ where
                 }
             }
             if acknowledged.is_some() {
-                // This process already consumed request_id and exited without presenting.
-                return WaitOutcome::Failed {
-                    message: "Wallpaper renderer service stopped before presenting.".into(),
-                    rollback: true,
-                };
+                // This process acknowledged the request and exited before presenting.
+                return Err("Wallpaper renderer service stopped before presenting.".into());
             }
             let deadline =
                 *handoff_deadline.get_or_insert_with(|| Instant::now() + restart_handoff);
             if Instant::now() >= deadline {
-                return WaitOutcome::Failed {
-                    message: "Wallpaper renderer service stopped before presenting.".into(),
-                    rollback: true,
-                };
+                return Err("Wallpaper renderer service stopped before presenting.".into());
             }
         } else {
             handoff_deadline = None;
@@ -203,10 +233,7 @@ where
             if acknowledged.is_none()
                 && ((!supervisor_busy && now >= ack_deadline) || now >= busy_ack_deadline)
             {
-                return WaitOutcome::Failed {
-                    message: "Wallpaper renderer did not respond to reload.".into(),
-                    rollback: true,
-                };
+                return Err("Wallpaper renderer did not respond to reload.".into());
             }
         }
         std::thread::sleep(RELOAD_POLL);
@@ -229,10 +256,9 @@ fn verify_target_presented(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_with<B, F, W, C, R, A>(
+fn apply_with<R, A, B, W, C, F>(
     config_path: &Path,
-    assignment: &Assignment,
-    prepare: impl FnOnce(&mut Config) -> Result<(Vec<Output>, bool)>,
+    prepare: impl FnOnce(&mut Config) -> Result<Vec<Output>>,
     request_id: &str,
     mut read_before: B,
     mut write_request: W,
@@ -245,7 +271,7 @@ fn apply_with<B, F, W, C, R, A>(
 ) -> Result<Vec<Output>>
 where
     B: FnMut() -> Option<SupervisorStatus>,
-    W: FnMut(&str, Option<ExpectedApply>) -> Result<()>,
+    W: FnMut(&str, ExpectedApply) -> Result<()>,
     C: FnMut(&str),
     F: FnMut() -> Result<()>,
     R: FnMut() -> Option<SupervisorStatus>,
@@ -253,80 +279,59 @@ where
 {
     let lock = library::lock_config(config_path)?;
     let before = read_before();
-    let (undo, (targets, verify_start, cleared_overrides)) =
-        library::edit_assignments_locked(&lock, config_path, |config| {
-            let prior = (assignment.properties.is_empty() && config.has_properties())
-                .then(|| config.clone());
-            let (targets, verify_start) = prepare(config)?;
-            let cleared_overrides = assignment.properties.is_empty()
-                && targets.iter().any(|output| {
-                    let showing = before
-                        .as_ref()
-                        .and_then(|status| status.presented.get_exact(output));
-                    showing
-                        .or_else(|| prior.as_ref()?.get(output))
-                        .is_some_and(|a| !a.properties.is_empty())
-                });
-            Ok((targets, verify_start, cleared_overrides))
-        })?;
-    let await_status = before.is_some() || verify_start;
-    let rollback = || {
-        if let Err(e) = crate::library::restore_assignment_locked(&lock, config_path, &undo) {
-            log::warn!("Cannot restore previous assignment after apply failure: {e:#}");
-        }
-    };
-    let expected = verify_start.then(|| {
-        let mut expected = Config::default();
-        for output in &targets {
-            expected.insert(output, assignment.clone());
-        }
+    let committed = library::read_config(config_path)?;
+    let original_revision = renderer::config_revision(committed.as_ref())?;
+    let mut assignments = committed.unwrap_or_default();
+    if original_revision.is_none()
+        && let Some(status) = &before
+        && status.state == SupervisorState::Presenting
+        && status.presented.group.is_none()
+    {
+        // Preserve a running wallpaper.env assignment during the first Apply.
+        assignments = status.presented.clone();
+    }
+    let targets = prepare(&mut assignments)?;
+    write_request(
+        request_id,
         ExpectedApply {
-            assignments: expected,
-            require_readiness: cleared_overrides,
-        }
-    });
-    if await_status && let Err(e) = write_request(request_id, expected) {
-        rollback();
-        return Err(e);
-    }
-    if let Err(e) = reload_service() {
-        if await_status {
-            clear_request(request_id);
-        }
-        rollback();
-        return Err(e);
-    }
-    if await_status {
-        let outcome = wait_for_supervisor(
+            assignments: assignments.clone(),
+            targets: targets.clone(),
+            owner: renderer::current_process_id(),
+            config_path: config_path.into(),
+            original_revision,
+        },
+    )?;
+    drop(lock);
+    let outcome = reload_service().map(|()| {
+        wait_for_supervisor(
             before.map(|status| status.process),
             request_id,
             ack_timeout,
             restart_handoff,
             read_status,
             alive,
-        );
+        )
+    });
+    {
+        let _lock = library::lock_config(config_path)?;
         clear_request(request_id);
-        match outcome {
-            WaitOutcome::Presented(status) => {
-                for output in &targets {
-                    if let Err(e) = verify_target_presented(&status, output, assignment) {
-                        rollback();
-                        return Err(e);
-                    }
-                }
-            }
-            WaitOutcome::Failed {
-                message,
-                rollback: should_rollback,
-            } => {
-                if should_rollback {
-                    rollback();
-                }
-                anyhow::bail!("{message}");
-            }
-        }
     }
-    Ok(targets)
+    match outcome? {
+        Ok(status) => {
+            anyhow::ensure!(
+                status.presented.group == assignments.group,
+                "The requested display layout was not applied."
+            );
+            for output in &targets {
+                let wanted = assignments
+                    .effective(output)
+                    .context("Missing requested assignment")?;
+                verify_target_presented(&status, output, wanted)?;
+            }
+            Ok(targets)
+        }
+        Err(message) => anyhow::bail!("{message}"),
+    }
 }
 
 /// Sets connected displays already assigned this wallpaper to the same
@@ -357,64 +362,94 @@ impl Platform {
     pub fn apply(
         &self,
         output: &Output,
+        group: Option<(library::GroupMode, Vec<Output>)>,
         wallpaper: &str,
         values: &Overrides,
     ) -> Result<Vec<Output>> {
-        anyhow::ensure!(
-            cfg!(target_os = "linux"),
-            "Apply is currently supported on Linux only"
-        );
         let project = renderer::verify_runnable(wallpaper)?;
         anyhow::ensure!(
             values.is_empty() || project.kind == "scene",
             "Property overrides require a scene wallpaper."
         );
-        let properties = properties::normalize(&project.properties, values, true)?;
         let assignment = Assignment {
             wallpaper_id: wallpaper.into(),
-            properties,
+            properties: properties::normalize(&project.properties, values, true)?,
         };
-        let config_path = library::config_path();
+        self.configure(|config| {
+            let connected = discover().context("Cannot list connected Wayland displays.")?;
+            confirm_endpoints(std::slice::from_ref(output), &connected)?;
+            if let Some((mode, targets)) = group {
+                confirm_endpoints(&targets, &connected)?;
+                let group = library::DisplayGroup {
+                    mode,
+                    members: targets.iter().map(Output::key).collect(),
+                    connector_identities: targets
+                        .iter()
+                        .filter_map(|output| match (output.key(), &output.identity) {
+                            (OutputKey::Connector(name), Some(identity)) => {
+                                Some((name, identity.clone()))
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                    assignment,
+                };
+                group.resolve(&connected)?;
+                config.group = Some(group);
+                Ok(targets)
+            } else {
+                config.group = None;
+                assign_properties(config, output, &assignment, &connected)
+            }
+        })
+    }
+
+    pub fn restore_profile(&self, name: &str, snapshot: &[Output]) -> Result<Vec<Output>> {
+        self.configure(|config| {
+            let profiles = library::load_profiles(&library::config_path())?;
+            let saved = profiles
+                .get(name)
+                .context("Display profile no longer exists.")?;
+            let targets = layout_targets(saved, snapshot)?;
+            config.outputs.extend(saved.outputs.clone());
+            config.displays.extend(saved.displays.clone());
+            for output in &targets {
+                if let Some(assignment) = saved.get(output) {
+                    config.insert(output, assignment.clone());
+                }
+            }
+            config.group = saved.group.clone();
+            Ok(targets)
+        })
+    }
+
+    pub fn restore_independent(&self, snapshot: &[Output]) -> Result<Vec<Output>> {
+        self.configure(|config| {
+            config.group = None;
+            layout_targets(config, snapshot)
+        })
+    }
+
+    fn configure(
+        &self,
+        prepare: impl FnOnce(&mut Config) -> Result<Vec<Output>>,
+    ) -> Result<Vec<Output>> {
+        anyhow::ensure!(
+            cfg!(target_os = "linux"),
+            "Apply is currently supported on Linux only"
+        );
         let request_id = renderer::new_request_id();
         apply_with(
-            &config_path,
-            &assignment,
-            |config| {
-                let affects_properties = !assignment.properties.is_empty()
-                    || config.has_properties()
-                    || renderer::last_safe_has_properties();
-                let connected = if affects_properties {
-                    let connected = discover()
-                        .context("Cannot list displays to check wallpaper property overrides.")?;
-                    anyhow::ensure!(
-                        connected
-                            .iter()
-                            .any(|o| o.name == output.name && o.identity == output.identity),
-                        "The selected display changed. Reopen the gallery and try again."
-                    );
-                    connected
-                } else {
-                    Vec::new()
-                };
-                let targets = assign_properties(config, output, &assignment, &connected)?;
-                if affects_properties {
-                    renderer::preflight_properties(
-                        config,
-                        &connected,
-                        &targets,
-                        &assignment,
-                        &project,
-                    )?;
-                }
-                Ok((targets, affects_properties))
-            },
+            &library::config_path(),
+            prepare,
             &request_id,
-            crate::renderer::read_live_supervisor_status,
-            crate::renderer::write_apply_request,
-            crate::renderer::clear_apply_request_if,
+            renderer::read_live_supervisor_status,
+            |id, expected| {
+                renderer::plan(Some(&expected), true)?;
+                renderer::write_apply_request(id, Some(expected))
+            },
+            renderer::clear_apply_request_if,
             || {
-                // Reload swaps renderers without a bare-background gap; units without
-                // ExecReload, or not running, are restarted instead.
                 let result = std::process::Command::new("systemctl")
                     .args([
                         "--user",
@@ -430,23 +465,59 @@ impl Platform {
                 );
                 Ok(())
             },
-            crate::renderer::read_supervisor_status,
-            crate::renderer::process_alive,
+            || {
+                let lifecycle = renderer::read_supervisor_status();
+                renderer::read_apply_result(&request_id).or(lifecycle)
+            },
+            renderer::process_alive,
             ACK_TIMEOUT,
             RESTART_HANDOFF,
         )
     }
 }
+
+fn layout_targets(config: &Config, snapshot: &[Output]) -> Result<Vec<Output>> {
+    let connected = discover().context("Cannot list connected Wayland displays.")?;
+    if let Some(group) = &config.group {
+        group.resolve(snapshot)?;
+    }
+    let targets: Vec<_> = snapshot
+        .iter()
+        .filter(|output| config.effective(output).is_some())
+        .cloned()
+        .collect();
+    anyhow::ensure!(
+        !targets.is_empty(),
+        "No saved assignments for the connected displays."
+    );
+    confirm_endpoints(&targets, &connected)?;
+    Ok(targets)
+}
+
+pub(crate) fn confirm_endpoints(expected: &[Output], connected: &[Output]) -> Result<()> {
+    for target in expected {
+        anyhow::ensure!(
+            connected.iter().any(|output| output.same_endpoint(target)),
+            "Display {} disconnected or changed during Apply.",
+            target.label()
+        );
+    }
+    Ok(())
+}
+
 pub fn outputs() -> Vec<Output> {
     discover().unwrap_or_default()
 }
 /// The enabled outputs, or None when neither Wayland nor niri could be queried.
 pub fn discover() -> Option<Vec<Output>> {
-    let niri = niri_outputs();
     #[cfg(target_os = "linux")]
     let wayland = wayland::discover().ok();
     #[cfg(not(target_os = "linux"))]
     let wayland: Option<Vec<Output>> = None;
+    let niri = (wayland.as_ref().is_none_or(Vec::is_empty)
+        || std::env::var_os("NIRI_SOCKET").is_some())
+    .then(niri_outputs)
+    .flatten();
     if niri.is_none() && wayland.is_none() {
         return None;
     }
@@ -484,7 +555,7 @@ pub fn discover() -> Option<Vec<Output>> {
 #[cfg(target_os = "linux")]
 mod wayland {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, os::unix::fs::MetadataExt, path::PathBuf};
     use wayland_client::{
         Connection, Dispatch, QueueHandle,
         protocol::{wl_output, wl_registry},
@@ -502,16 +573,19 @@ mod wayland {
             _: &Connection,
             q: &QueueHandle<Self>,
         ) {
-            if let wl_registry::Event::Global {
-                name,
-                interface,
-                version,
-            } = event
-                && interface == "wl_output"
-                && version >= 4
-            {
-                state.outputs.insert(name, Output::default());
-                registry.bind::<wl_output::WlOutput, _, _>(name, 4, q, name);
+            match event {
+                wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } if interface == "wl_output" && version >= 4 => {
+                    state.outputs.insert(name, Output::default());
+                    registry.bind::<wl_output::WlOutput, _, _>(name, 4, q, name);
+                }
+                wl_registry::Event::GlobalRemove { name } => {
+                    state.outputs.remove(&name);
+                }
+                _ => {}
             }
         }
     }
@@ -524,7 +598,9 @@ mod wayland {
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
-            let out = state.outputs.get_mut(id).unwrap();
+            let Some(out) = state.outputs.get_mut(id) else {
+                return;
+            };
             match event {
                 wl_output::Event::Name { name } => out.name = name,
                 wl_output::Event::Geometry { make, model, .. } => {
@@ -547,17 +623,37 @@ mod wayland {
             }
         }
     }
+    fn socket_identity() -> Option<(u64, u64)> {
+        if std::env::var_os("WAYLAND_SOCKET").is_some() {
+            return None;
+        }
+        let display = PathBuf::from(std::env::var_os("WAYLAND_DISPLAY")?);
+        let path = if display.is_absolute() {
+            display
+        } else {
+            PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(display)
+        };
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    }
+
     pub fn discover() -> Result<Vec<Output>> {
+        let before = socket_identity();
         let conn = Connection::connect_to_env()?;
         let mut queue = conn.new_event_queue();
         conn.display().get_registry(&queue.handle(), ());
         let mut state = State::default();
         queue.roundtrip(&mut state)?;
         queue.roundtrip(&mut state)?;
+        let socket = before.filter(|before| Some(*before) == socket_identity());
         Ok(state
             .outputs
-            .into_values()
-            .filter(|o| !o.name.is_empty() && o.width > 0)
+            .into_iter()
+            .filter(|(_, o)| !o.name.is_empty() && o.width > 0)
+            .map(|(global, mut output)| {
+                output.lifetime = socket.map(|socket| OutputLifetime { socket, global });
+                output
+            })
             .collect())
     }
 }
@@ -572,6 +668,23 @@ mod tests {
             serial: serial.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn apply_rejects_a_new_wayland_global_on_the_same_connector() {
+        let mut first = output("DP-1", "Acme", "View", "101");
+        assign_identities(std::slice::from_mut(&mut first));
+        first.lifetime = Some(OutputLifetime {
+            global: 4,
+            socket: (1, 2),
+        });
+        let mut reconnected = first.clone();
+        reconnected.lifetime.as_mut().unwrap().global = 7;
+        assert_eq!(first.key(), reconnected.key());
+        assert!(confirm_endpoints(std::slice::from_ref(&first), &[reconnected]).is_err());
+        assert!(
+            confirm_endpoints(std::slice::from_ref(&first), std::slice::from_ref(&first)).is_ok()
+        );
     }
     #[test]
     fn identities_follow_the_display_not_the_connector() {
@@ -661,13 +774,7 @@ mod tests {
             },
             |_| true,
         );
-        assert_eq!(
-            outcome,
-            WaitOutcome::Failed {
-                message: "exit status: 1".into(),
-                rollback: true,
-            }
-        );
+        assert_eq!(outcome, Err("exit status: 1".into()));
 
         // R6: Restart handoff survives old PID exiting before new supervisor publishes Starting.
         let mut step = 0;
@@ -702,7 +809,7 @@ mod tests {
             },
             |proc| proc == p2,
         );
-        assert!(matches!(outcome, WaitOutcome::Presented(_)));
+        assert!(outcome.is_ok());
 
         // R7: Once acknowledged, supervisor owns the deadline beyond ack_timeout.
         let mut step = 0;
@@ -729,7 +836,7 @@ mod tests {
             },
             |_| true,
         );
-        assert!(matches!(outcome, WaitOutcome::Presented(_)));
+        assert!(outcome.is_ok());
 
         // Supervisor dying after acknowledging request_id fails and rolls back even if a new
         // process immediately starts with request_id: None.
@@ -764,14 +871,11 @@ mod tests {
             },
             |proc| proc == p2,
         );
-        assert!(matches!(
-            outcome,
-            WaitOutcome::Failed { rollback: true, .. }
-        ));
+        assert!(outcome.is_err());
     }
 
     #[test]
-    fn apply_with_rolls_back_on_service_error_and_omitted_or_fallback_target() {
+    fn apply_keeps_committed_config_on_service_error_and_omitted_or_fallback_target() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("assignments.json");
         let target = Output {
@@ -802,11 +906,10 @@ mod tests {
             ..Default::default()
         };
 
-        // R4 + R3: systemctl error rolls back first Apply by deleting assignments.json.
+        // R4 + R3: systemctl error leaves first Apply uncommitted.
         let err = apply_with(
             &path,
-            &wallpaper,
-            |config| Ok((assign_properties(config, &target, &wallpaper, &[])?, false)),
+            |config| assign_properties(config, &target, &wallpaper, &[]),
             "req-cmd-fail",
             || Some(before.clone()),
             |_, _| Ok(()),
@@ -821,7 +924,7 @@ mod tests {
         assert!(format!("{err:#}").contains("Service reload failed"));
         assert!(!path.exists());
 
-        // R2: Disconnected target omitted from presented config triggers error and rollback.
+        // R2: Disconnected target omitted from presented config triggers error without replacing committed assignments.
         crate::library::save_assignment(&path, &target, "111").unwrap();
         let mut only_other = crate::library::Config::default();
         only_other.insert(
@@ -833,8 +936,7 @@ mod tests {
         );
         let err = apply_with(
             &path,
-            &wallpaper,
-            |config| Ok((assign_properties(config, &target, &wallpaper, &[])?, false)),
+            |config| assign_properties(config, &target, &wallpaper, &[]),
             "req-omitted",
             || Some(before.clone()),
             |_, _| Ok(()),
@@ -866,7 +968,7 @@ mod tests {
             "111"
         );
 
-        // R2: Fallback on target display triggers error and rollback even if ID matched.
+        // R2: Fallback on target display triggers error without replacing committed assignments even if ID matched.
         let mut with_target = crate::library::Config::default();
         with_target.insert(
             &target,
@@ -877,8 +979,7 @@ mod tests {
         );
         let err = apply_with(
             &path,
-            &wallpaper,
-            |config| Ok((assign_properties(config, &target, &wallpaper, &[])?, false)),
+            |config| assign_properties(config, &target, &wallpaper, &[]),
             "req-fallback",
             || Some(before.clone()),
             |_, _| Ok(()),
@@ -911,7 +1012,7 @@ mod tests {
         );
     }
     #[test]
-    fn property_apply_updates_only_connected_matching_outputs_and_rolls_back_together() {
+    fn property_apply_stages_only_connected_matching_outputs() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("assignments.json");
         let output = |name: &str| Output {
@@ -947,30 +1048,27 @@ mod tests {
         let connected = [first.clone(), second.clone(), different.clone()];
         let result = apply_with(
             &path,
-            &updated,
-            |config| {
-                Ok((
-                    assign_properties(config, &first, &updated, &connected)?,
-                    true,
-                ))
-            },
+            |config| assign_properties(config, &first, &updated, &connected),
             "req-cold",
             || None,
             |request, expected| {
                 assert_eq!(request, "req-cold");
-                let expected = expected.unwrap().assignments;
-                assert_eq!(expected.get(&first), Some(&updated));
-                assert_eq!(expected.get(&second), Some(&updated));
-                assert!(expected.get(&different).is_none());
+                assert_eq!(expected.targets, [&first, &second].map(Clone::clone));
+                assert_eq!(expected.assignments.get(&first), Some(&updated));
+                assert_eq!(expected.assignments.get(&second), Some(&updated));
+                assert_eq!(
+                    expected.assignments.get(&disconnected),
+                    original.get(&disconnected)
+                );
+                assert_eq!(
+                    expected.assignments.get(&different),
+                    original.get(&different)
+                );
                 Ok(())
             },
             |_| {},
             || {
-                let applied = library::load_config(&path).unwrap();
-                assert_eq!(applied.get(&first), Some(&updated));
-                assert_eq!(applied.get(&second), Some(&updated));
-                assert_eq!(applied.get(&disconnected), original.get(&disconnected));
-                assert_eq!(applied.get(&different), original.get(&different));
+                assert_eq!(library::load_config(&path).unwrap(), original);
                 Ok(())
             },
             || {
@@ -997,7 +1095,7 @@ mod tests {
         assert_eq!(library::load_config(&path).unwrap(), original);
     }
     #[test]
-    fn clearing_last_override_requires_renderer_readiness() {
+    fn clearing_last_override_is_staged_before_reload() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("assignments.json");
         let output = Output {
@@ -1019,14 +1117,12 @@ mod tests {
         library::write_config(&path, &previous).unwrap();
         let failure = apply_with(
             &path,
-            &wallpaper,
-            |config| Ok((assign_properties(config, &output, &wallpaper, &[])?, true)),
+            |config| assign_properties(config, &output, &wallpaper, &[]),
             "reset",
             || None,
             |id, expected| {
                 assert_eq!(id, "reset");
-                let expected = expected.unwrap();
-                assert!(expected.require_readiness);
+                assert_eq!(expected.targets, std::slice::from_ref(&output));
                 assert_eq!(expected.assignments.get(&output), Some(&wallpaper));
                 anyhow::bail!("stub request write failure");
             },

@@ -418,7 +418,7 @@ impl Gallery {
         let reset_id = id.clone();
         let can_reset = values.is_some_and(|v| !v.is_empty()) || draft.is_some();
         let invalid = self.property_values(item).err();
-        let output = self.outputs.get(self.output);
+        let output = self.selected_output();
         let other_displays = output.is_some_and(|selected| {
             self.outputs.iter().any(|o| {
                 o.name != selected.name
