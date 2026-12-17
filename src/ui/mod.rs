@@ -1,6 +1,8 @@
 mod dialogs;
 mod header;
 mod inspector;
+mod property_editor;
+pub(crate) use property_editor::PropertyEditor;
 
 use super::*;
 use crate::preferences::{MAX_SIDEBAR, MIN_SIDEBAR, ThumbnailSize};
@@ -45,6 +47,8 @@ pub(crate) fn init(cx: &mut App) {
     theme.accent = rgb(0x2d322e).into();
     theme.accent_foreground = rgb(INK).into();
     theme.primary = rgb(PEARL).into();
+    theme.slider_bar = rgb(PEARL).into();
+    theme.slider_thumb = rgb(0x19251d).into();
     theme.primary_hover = rgb(0xe8f1e9).into();
     theme.primary_active = rgb(0xbacdbd).into();
     theme.primary_foreground = rgb(0x19251d).into();
@@ -372,6 +376,7 @@ impl Render for Gallery {
         {
             self.renders += 1;
         }
+        self.sync_property_widgets(window, cx);
         self.frame += 1;
         self.cancel_offscreen_thumbnails();
         let viewport = window.viewport_size();
@@ -529,6 +534,9 @@ impl Render for Gallery {
             .text_color(rgb(INK))
             .on_action(|_: &Quit, _, cx| cx.quit())
             .on_action(cx.listener(|this, _: &Apply, _, cx| this.apply(cx)))
+            .on_action(cx.listener(|this, _: &FocusProperties, window, _| {
+                this.focus_properties(window);
+            }))
             .on_action(
                 cx.listener(|this, _: &Next, _, cx| this.move_selection(grid::Step::Next, cx)),
             )

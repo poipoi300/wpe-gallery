@@ -6,5 +6,6 @@ pub mod collections;
 pub mod hash_cache;
 pub mod library;
 pub mod media;
+pub mod properties;
 pub mod renderer;
 pub mod safety;

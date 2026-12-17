@@ -29,8 +29,33 @@ reloads. Gallery appearance, sidebar width and sort order are saved in
 `$XDG_CONFIG_HOME/wpe-gallery/collections.json` (retaining IDs of temporarily uninstalled items and never overwriting an unreadable file).
 
 The gallery is deliberately local-only in v0.2: no Workshop
-subscription management, playlists, or property editor yet.
+subscription management or playlists.
 See the [issue tracker](https://github.com/poipoi300/wpe-gallery/issues).
+
+## Wallpaper properties
+
+Open a scene wallpaper to edit its supported controls in the inspector.
+Colors accept RGB or RGBA hex and normalized decimal values. Sliders have
+step buttons, and file inputs
+accept absolute paths to local files. The gallery checks chosen files when
+applying. Manifest file defaults are labels only in the editor.
+Press **F6** to focus the property controls, **Tab** to move between controls
+and **Escape** to return to the gallery.
+
+**Save properties** remembers the wallpaper's choices for later. **Apply**
+saves the choices and then requests the new assignment. If the renderer
+rejects Apply, the saved choices remain available for editing. Use **Reset** or
+**Reset all**, then save or apply, to restore the wallpaper's defaults.
+Saved preferences live in `$XDG_CONFIG_HOME/wpe-gallery/properties.json`.
+The launcher reads the values saved with each display's assignment, so edits
+that have only been saved in the gallery take effect after Apply.
+
+The current renderer shares its property flags across the whole process.
+When a wallpaper is already assigned to several connected displays, Apply
+updates its properties on those displays together. When wallpapers share a
+key, Apply requires compatible control types and matching effective values. Reset the override to use the wallpaper's default or choose
+wallpapers with compatible values. Displays without an identity use their
+connector as the output key. Distinct per-display overrides need renderer support. Web and video wallpaper property editing is unavailable.
 
 ## Build and run
 
@@ -129,10 +154,9 @@ their single-display behavior, subject to the same whitelist checks; unset WPE_O
 Disconnected-output assignments are retained; edit the file to remove stale names
 and reopen the app after display changes. Hotplug handling is future work.
 
-The properties map is reserved. Upstream currently treats --set-property globally;
-the launcher rejects nonempty maps instead of misapplying one output's values to
-all wallpapers. Service-start success does not guarantee a wallpaper will render:
-inspect `journalctl --user -u linux-wallpaperengine.service` for renderer failures.
+The launcher checks assignment overrides against each project's declarations
+before starting the shared renderer. See [Wallpaper properties](#wallpaper-properties).
+Inspect `journalctl --user -u linux-wallpaperengine.service` for renderer failures.
 
 ### Web wallpaper CEF startup note
 
@@ -174,12 +198,14 @@ one has presented frames. niri and wlroots stack the newer layer surface on top,
 so every output goes straight from the old wallpaper to the new one, with no bare
 background in between. Readiness is the renderer's own `--screenshot` file in a
 private temporary directory; after 15 s without it (for example, paused behind a
-fullscreen window) the old renderer is replaced anyway. `last-safe-assignments.json`
+fullscreen window) an ordinary launch can replace the renderer without a
+screenshot. Applying or clearing property overrides requires the readiness
+screenshot before replacing the old renderer. `last-safe-assignments.json`
 is updated only once the new renderer is promoted, so a crashing replacement never
 poisons the fallback. The supervisor publishes reload state in
 `$XDG_RUNTIME_DIR/wpe-gallery/supervisor.json` (correlated with a per-Apply
-request ID in `request.json`) so Apply stays in `Applying…` until the target
-display actually presents the requested wallpaper, or restores the previous
+request ID in `request.json`) so Apply stays in `Applying…` until the launcher
+reports readiness for the requested assignment, or restores the previous
 `assignments.json` state and reports the error if the reload fails, omits the
 output, or falls back. A replacement that exits
 before presenting leaves the current renderer running and is logged; a reload in

@@ -164,3 +164,21 @@ settings.
 - **Remaining open scope for `#9`:** Exact Steam Workshop `1589757429` (DVD
   Screensaver), NVIDIA/niri sessions, and real systemd service validation remain
   unverified and keep `#9` open until an upstream link-order fix lands.
+
+## Issue #3 scene properties
+
+- A synthetic launcher test reproduced the original rejection of assignments
+  with overrides and then passed with typed Boolean, slider, color, choice
+  and file arguments. It exercises incompatible output assignments, the
+  revalidated last-safe set and a missing user-selected file.
+- The installed renderer's list-properties mode accepted the generated argument
+  pairs for two synthetic scenes in a private runtime and D-Bus session.
+  It applied each shared flag to both projects. The test used synthetic assets
+  and exited before rendering or starting audio.
+- The isolated GPUI test covers keyboard entry, validation and return to the
+  gallery. On a private headless Sway compositor, synthetic pointer checks
+  verified that Save remembers settings across relaunch and Apply sends
+  them to the stub supervisor. The inspector was reviewed at 344 px and 268 px.
+- No Steam data, user audio devices or live wallpaper services were used.
+  The renderer provides shared readiness, so independently applied values for
+  different displays remain contingent on upstream support.

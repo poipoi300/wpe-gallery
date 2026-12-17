@@ -13,7 +13,7 @@
 //! once the compositor answers the first frames. Measured under headless sway
 //! and nested niri, the file appears 150-180 ms after the first visible frame.
 use super::{
-    SupervisorState, SupervisorStatus,
+    ApplyRequest, ExpectedApply, SupervisorState, SupervisorStatus,
     compat::{self, RendererDiagnostic},
 };
 use crate::library::Config;
@@ -65,6 +65,8 @@ struct Instance {
     child: Child,
     ready: PathBuf,
     started: Instant,
+    require_readiness: bool,
+    validate_ready: Option<PromoteHook>,
     /// Runs once the renderer has presented and replaced the previous one.
     on_promote: Option<PromoteHook>,
 }
@@ -113,6 +115,8 @@ impl Instance {
             child,
             ready,
             started: Instant::now(),
+            require_readiness: false,
+            validate_ready: None,
             on_promote,
         })
     }
@@ -165,15 +169,16 @@ fn run<T, S, W, R, D>(
     mut diagnose: D,
 ) -> Result<()>
 where
-    T: FnMut() -> Option<String>,
-    S: FnMut(u64, Option<String>) -> Result<Instance>,
+    T: FnMut() -> Option<ApplyRequest>,
+    S: FnMut(u64, Option<String>, Option<ExpectedApply>) -> Result<Instance>,
     W: FnMut(Option<Duration>) -> Result<Vec<Event>>,
     R: FnMut(StatusReport),
     D: FnMut() -> RendererDiagnostic,
 {
     let mut current: Option<Instance> = None;
     let mut generation: u64 = 1;
-    let request_id = take_request();
+    let request = take_request();
+    let request_id = request.as_ref().map(|r| r.id.clone());
     report(StatusReport {
         generation,
         request_id: request_id.clone(),
@@ -182,7 +187,11 @@ where
         fallbacks: Config::default(),
         message: None,
     });
-    let mut pending = match spawn(generation, request_id.clone()) {
+    let mut pending = match spawn(
+        generation,
+        request_id.clone(),
+        request.and_then(|r| r.expected),
+    ) {
         Ok(instance) => Some(instance),
         Err(error) => {
             report(StatusReport {
@@ -224,7 +233,8 @@ where
             // A newer request supersedes a renderer still starting.
             drop(pending.take());
             generation += 1;
-            let request_id = take_request();
+            let request = take_request();
+            let request_id = request.as_ref().map(|r| r.id.clone());
             report(StatusReport {
                 generation,
                 request_id: request_id.clone(),
@@ -233,19 +243,34 @@ where
                 fallbacks: Config::default(),
                 message: None,
             });
-            // Like a restart, a failed verification stops everything.
-            pending = match spawn(generation, request_id.clone()) {
+            pending = match spawn(
+                generation,
+                request_id.clone(),
+                request.and_then(|r| r.expected),
+            ) {
                 Ok(instance) => Some(instance),
                 Err(error) => {
+                    // A process-wide conflict (for example, after reconnecting a
+                    // display) cannot be repaired by killing a presenting renderer.
+                    let keep_current = error.is::<super::PropertyPlanError>() && current.is_some();
+                    let (presented, fallbacks) = current
+                        .as_ref()
+                        .filter(|_| keep_current)
+                        .map(|instance| (instance.presented.clone(), instance.fallbacks.clone()))
+                        .unwrap_or_default();
                     report(StatusReport {
                         generation,
                         request_id,
                         state: SupervisorState::Failed,
-                        presented: Config::default(),
-                        fallbacks: Config::default(),
+                        presented,
+                        fallbacks,
                         message: Some(format!("{error:#}")),
                     });
-                    return Err(error);
+                    if !keep_current {
+                        return Err(error);
+                    }
+                    eprintln!("wallpaperengine-start: {error:#}");
+                    None
                 }
             };
         }
@@ -293,7 +318,7 @@ where
         let request_id = next.request_id.clone();
         let has_web = next.has_web;
         *pending = None;
-        if current.is_none() {
+        let Some(active) = current.as_ref() else {
             let message = before_presenting_message(status, has_web, false, diagnose);
             report(StatusReport {
                 generation,
@@ -304,15 +329,15 @@ where
                 message: Some(message.clone()),
             });
             return Ok(Some(RendererExit::BeforePresenting(message)));
-        }
+        };
         let message = before_presenting_message(status, has_web, true, diagnose);
         eprintln!("wallpaperengine-start: {message}");
         report(StatusReport {
             generation,
             request_id,
             state: SupervisorState::Failed,
-            presented: Config::default(),
-            fallbacks: Config::default(),
+            presented: active.presented.clone(),
+            fallbacks: active.fallbacks.clone(),
             message: Some(message),
         });
         return Ok(None);
@@ -320,6 +345,44 @@ where
     let ready = next.ready.exists();
     if !ready && next.started.elapsed() < READY_TIMEOUT {
         return Ok(None);
+    }
+    let require_readiness = next.require_readiness
+        || current
+            .as_ref()
+            .is_some_and(|active| active.presented.has_properties());
+    let failure = if ready {
+        next.validate_ready
+            .take()
+            .and_then(|validate| validate().err().map(|e| format!("{e:#}")))
+    } else if require_readiness {
+        Some(format!(
+            "The replacement renderer did not become ready within {READY_TIMEOUT:?}."
+        ))
+    } else {
+        None
+    };
+    if let Some(mut message) = failure {
+        if current.is_some() {
+            message.push_str(" The previous wallpaper is still running.");
+        }
+        let generation = next.generation;
+        let request_id = next.request_id.clone();
+        *pending = None;
+        let (presented, fallbacks) = current
+            .as_ref()
+            .map(|instance| (instance.presented.clone(), instance.fallbacks.clone()))
+            .unwrap_or_default();
+        report(StatusReport {
+            generation,
+            request_id,
+            state: SupervisorState::Failed,
+            presented,
+            fallbacks,
+            message: Some(message.clone()),
+        });
+        return Ok(current
+            .is_none()
+            .then_some(RendererExit::BeforePresenting(message)));
     }
     if !ready {
         eprintln!(
@@ -416,8 +479,19 @@ fn timespec(d: Duration) -> libc::timespec {
 }
 
 /// Verifies the assignments and starts a renderer that reports readiness.
-fn spawn_renderer(dir: &Path, generation: u64, request_id: Option<String>) -> Result<Instance> {
-    let plan = super::plan()?;
+fn spawn_renderer(
+    dir: &Path,
+    generation: u64,
+    request_id: Option<String>,
+    expected: Option<ExpectedApply>,
+) -> Result<Instance> {
+    let plan = super::plan(expected.as_ref().map(|request| &request.assignments), true)?;
+    let require_readiness = plan.selected.has_properties()
+        || expected
+            .as_ref()
+            .is_some_and(|request| request.require_readiness);
+    let targets = (expected.is_some() || require_readiness).then(|| plan.targets());
+
     // BMP: the cheapest format to write for a one-off full-output capture.
     let ready = dir.join(format!("ready-{generation}.bmp"));
     let mut command = Command::new(&plan.args[0]);
@@ -430,7 +504,7 @@ fn spawn_renderer(dir: &Path, generation: u64, request_id: Option<String>) -> Re
     let fallbacks = plan.fallbacks.clone();
     let has_web = plan.has_web;
     let on_promote: PromoteHook = Box::new(move || plan.record_last_safe());
-    Instance::spawn(
+    let mut instance = Instance::spawn(
         generation,
         request_id,
         presented,
@@ -439,7 +513,25 @@ fn spawn_renderer(dir: &Path, generation: u64, request_id: Option<String>) -> Re
         command,
         ready,
         Some(on_promote),
-    )
+    )?;
+    instance.require_readiness = require_readiness;
+    if let Some(targets) = targets {
+        instance.validate_ready = Some(Box::new(move || {
+            let outputs = crate::backend::discover()
+                .context("Cannot confirm that the displays are still connected.")?;
+            for target in targets {
+                anyhow::ensure!(
+                    outputs
+                        .iter()
+                        .any(|o| o.name == target.name && o.identity == target.identity),
+                    "Display {} changed before the replacement renderer became ready.",
+                    target.label()
+                );
+            }
+            Ok(())
+        }));
+    }
+    Ok(instance)
 }
 
 pub fn launch() -> Result<()> {
@@ -455,8 +547,10 @@ pub fn launch() -> Result<()> {
         .context("create readiness directory")?;
     let process = super::current_process_id();
     let result = run(
-        || super::take_apply_request().map(|req| req.id),
-        |generation, request_id| spawn_renderer(dir.path(), generation, request_id),
+        super::take_apply_request,
+        |generation, request_id, expected| {
+            spawn_renderer(dir.path(), generation, request_id, expected)
+        },
         |timeout| signals.wait(timeout),
         |report| {
             let status = SupervisorStatus {
@@ -613,7 +707,7 @@ mod tests {
         let mut reloaded = false;
         run(
             || None,
-            |generation, request_id| {
+            |generation, request_id, _| {
                 spawned.set(generation);
                 let recorded = recorded.clone();
                 fake(
@@ -670,9 +764,12 @@ mod tests {
         run(
             || {
                 req_seq += 1;
-                Some(format!("req-{req_seq}"))
+                Some(ApplyRequest {
+                    id: format!("req-{req_seq}"),
+                    expected: None,
+                })
             },
-            |generation, request_id| {
+            |generation, request_id, _| {
                 let recorded = recorded.clone();
                 let hook: PromoteHook = Box::new(move || {
                     recorded.borrow_mut().push(generation);
@@ -732,13 +829,97 @@ mod tests {
     }
 
     #[test]
+    fn property_readiness_timeout_keeps_the_current_renderer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut active = fake(dir.path(), 1, None, "0", None, None).unwrap();
+        active.presented.outputs.insert(
+            "TEST-1".into(),
+            crate::library::Assignment {
+                wallpaper_id: "42".into(),
+                properties: crate::properties::Overrides::from([(
+                    "visible".into(),
+                    serde_json::json!(true),
+                )]),
+            },
+        );
+        active.fallbacks = active.presented.clone();
+        let mut current = Some(active);
+        let mut replacement = fake_with_script(
+            dir.path(),
+            2,
+            Some("properties".into()),
+            false,
+            "exec sleep 60".into(),
+            None,
+        )
+        .unwrap();
+        replacement.started -= READY_TIMEOUT;
+        let mut pending = Some(replacement);
+        let mut reports = Vec::new();
+        let result = settle(
+            &mut current,
+            &mut pending,
+            &mut |report| reports.push(report),
+            &mut ok_diagnostic,
+        );
+        assert!(result.unwrap().is_none());
+        assert!(pending.is_none());
+        let active = current.unwrap();
+        assert_eq!(active.generation, 1);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].presented, active.presented);
+        assert_eq!(reports[0].fallbacks, active.fallbacks);
+        assert_eq!(reports[0].request_id.as_deref(), Some("properties"));
+        assert_eq!(reports[0].state, SupervisorState::Failed);
+    }
+
+    #[test]
+    fn replacement_exit_reports_the_surviving_last_safe_assignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut active = fake(dir.path(), 1, None, "0", None, None).unwrap();
+        active.presented.outputs.insert(
+            "TEST-1".into(),
+            crate::library::Assignment {
+                wallpaper_id: "42".into(),
+                properties: crate::properties::Overrides::from([(
+                    "visible".into(),
+                    serde_json::json!(true),
+                )]),
+            },
+        );
+        active.fallbacks = active.presented.clone();
+        let mut current = Some(active);
+
+        let mut replacement =
+            fake(dir.path(), 2, Some("reset".into()), "0", Some(3), None).unwrap();
+        assert!(!replacement.child.wait().unwrap().success());
+        let mut pending = Some(replacement);
+        let mut reports = Vec::new();
+        let result = settle(
+            &mut current,
+            &mut pending,
+            &mut |report| reports.push(report),
+            &mut ok_diagnostic,
+        );
+        assert!(result.unwrap().is_none());
+        assert!(pending.is_none());
+        let active = current.unwrap();
+        assert_eq!(active.generation, 1);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].request_id.as_deref(), Some("reset"));
+        assert_eq!(reports[0].state, SupervisorState::Failed);
+        assert_eq!(reports[0].presented, active.presented);
+        assert_eq!(reports[0].fallbacks, active.fallbacks);
+    }
+
+    #[test]
     fn reports_renderer_failure() {
         let dir = tempfile::tempdir().unwrap();
         let recorded = Rc::new(Cell::new(false));
         let flag = recorded.clone();
         let error = run(
             || None,
-            |generation, request_id| {
+            |generation, request_id, _| {
                 let flag = flag.clone();
                 fake(
                     dir.path(),
@@ -769,8 +950,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reports = RefCell::new(Vec::new());
         let error = run(
-            || Some("req-zero".into()),
-            |generation, request_id| fake(dir.path(), generation, request_id, "0", Some(0), None),
+            || {
+                Some(ApplyRequest {
+                    id: "req-zero".into(),
+                    expected: None,
+                })
+            },
+            |generation, request_id, _| {
+                fake(dir.path(), generation, request_id, "0", Some(0), None)
+            },
             poll(Vec::new),
             |report| reports.borrow_mut().push((report.request_id, report.state)),
             ok_diagnostic,
@@ -790,7 +978,7 @@ mod tests {
         let reports = RefCell::new(Vec::new());
         let error = run(
             || None,
-            |generation, request_id| match generation {
+            |generation, request_id, _| match generation {
                 1 => fake(d, 1, request_id, "0", None, None),
                 _ => bail!("no reviewed-safe assignment"),
             },
@@ -815,8 +1003,13 @@ mod tests {
         let reports = RefCell::new(Vec::new());
         let mut reloaded = false;
         run(
-            || Some("req-web-trap".into()),
-            |generation, request_id| match generation {
+            || {
+                Some(ApplyRequest {
+                    id: "req-web-trap".into(),
+                    expected: None,
+                })
+            },
+            |generation, request_id, _| match generation {
                 1 => fake(d, 1, request_id, "0", None, None),
                 _ => fake_with_script(
                     d,
@@ -881,7 +1074,7 @@ mod tests {
         // Non-web SIGTRAP must not falsely attribute the crash to CEF link order.
         let non_web_err = run(
             || None,
-            |generation, request_id| {
+            |generation, request_id, _| {
                 fake_with_script(
                     d,
                     generation,
@@ -901,7 +1094,7 @@ mod tests {
         // Initial web SIGTRAP (exit code 133 via wrapper) enriches without "kept the previous".
         let initial_web_err = run(
             || None,
-            |generation, request_id| {
+            |generation, request_id, _| {
                 fake_with_script(d, generation, request_id, true, "exit 133".into(), None)
             },
             poll(Vec::new),
@@ -923,7 +1116,7 @@ mod tests {
         // Web SIGTRAP on an unaffected (Ok) renderer stays generic.
         let ok_renderer_err = run(
             || None,
-            |generation, request_id| {
+            |generation, request_id, _| {
                 fake_with_script(
                     d,
                     generation,
@@ -943,7 +1136,7 @@ mod tests {
         // Non-SIGTRAP failure on a web plan stays generic.
         let exit1_err = run(
             || None,
-            |generation, request_id| {
+            |generation, request_id, _| {
                 fake_with_script(d, generation, request_id, true, "exit 1".into(), None)
             },
             poll(Vec::new),

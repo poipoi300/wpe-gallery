@@ -12,6 +12,10 @@ fn run(home: &Path, config: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", config)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env("WPE_OUTPUT", "TEST-1")
         .env("WPE_BG", "1001")
         .env("WPE_FPS", "240")
@@ -343,4 +347,146 @@ fn diagnose_renderer_cli_reports_affected_ok_and_missing_without_execution() {
     assert!(out_missing.status.success(), "{:?}", out_missing);
     let diag_missing: Value = serde_json::from_slice(&out_missing.stdout).unwrap();
     assert_eq!(diag_missing["status"], "not_found");
+}
+
+#[test]
+fn launcher_validates_and_encodes_saved_properties() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let config = temp.path().join("config");
+    let photo = temp.path().join("fixture = photo.png");
+    fs::write(&photo, b"synthetic").unwrap();
+    let one = fixture_with_project(
+        &home, "1001",
+        br#"{"type":"Scene","file":"scene.json","general":{"properties":{
+            "enabled":{"type":"bool","value":false},
+            "speed":{"type":"slider","value":1,"min":0,"max":3},
+            "tint":{"type":"color","value":"1 0 0"},
+            "mode":{"type":"combo","value":0,"options":[{"value":0,"label":"Zero"},{"value":"a=b","label":"Choice"}]},
+            "photo":{"type":"file","value":"/does-not-exist/default.png"}
+        }}}"#,
+    );
+    let other = fixture_with_project(
+        &home, "1002",
+        br#"{"type":"scene","file":"scene.json","general":{"properties":{"enabled":{"type":"bool","value":true},"speed":{"type":null}}}}"#,
+    );
+    let whitelist = config.join("wpe-gallery/whitelist.json");
+    fs::create_dir_all(whitelist.parent().unwrap()).unwrap();
+    fs::write(
+        &whitelist,
+        json!({
+            "1001":{
+                "verdict":"safe","reviewed":"2026-11-16","reviewer":"synthetic test","notes":"",
+                "content_hash":wpe_gallery::safety::content_hash(&one).unwrap()
+            },
+            "1002":{
+                "verdict":"safe","reviewed":"2026-11-16","reviewer":"synthetic test","notes":"",
+                "content_hash":wpe_gallery::safety::content_hash(&other).unwrap()
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let assignments = config.join("linux-wallpaperengine/assignments.json");
+    fs::create_dir_all(assignments.parent().unwrap()).unwrap();
+    let mut saved = json!({"version":1,"outputs":{"TEST-1":{"wallpaper_id":"1001","properties":{
+        "enabled":true,"speed":1.5,"tint":"1.0 0.0 0.0","mode":"a=b","photo":{"file":photo}
+    }}}});
+    fs::write(&assignments, saved.to_string()).unwrap();
+    let result = run(&home, &config, &["--renderer-args"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let args: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
+    let values: Vec<_> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--set-property")
+        .map(|pair| pair[1].as_str())
+        .collect();
+    assert_eq!(
+        values,
+        [
+            "enabled=1",
+            "mode=a=b",
+            &format!("photo={}", photo.display()),
+            "speed=1.5",
+            "tint=1.0 0.0 0.0"
+        ]
+    );
+
+    saved["outputs"]["TEST-2"] = json!({"wallpaper_id":"1001"});
+    fs::write(&assignments, saved.to_string()).unwrap();
+    let result = run(&home, &config, &["--renderer-args"]);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("TEST-2") && stderr.contains("process-wide"),
+        "{stderr}"
+    );
+
+    saved["outputs"]["TEST-2"] = json!({"wallpaper_id":"1002"});
+    fs::write(&assignments, saved.to_string()).unwrap();
+    let result = run(&home, &config, &["--renderer-args"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    saved["outputs"]["TEST-2"] = json!({"wallpaper_id":"1002","properties":{"enabled":false}});
+    fs::write(&assignments, saved.to_string()).unwrap();
+    let result = run(&home, &config, &["--renderer-args"]);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("Property enabled conflicts between TEST-1 and TEST-2"),
+        "{stderr}"
+    );
+    let previous = assignments.with_file_name("last-safe-assignments.json");
+    fs::write(
+        &previous,
+        json!({"version":1,"outputs":{
+            "TEST-1":{"wallpaper_id":"1001"},
+            "TEST-2":{"wallpaper_id":"1002"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let result = run(&home, &config, &["--renderer-args"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("using the revalidated last-safe assignments")
+    );
+    let args: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(!args.iter().any(|arg| arg == "--set-property"));
+    fs::remove_file(previous).unwrap();
+
+    let second = json!({"version":1,"outputs":{"TEST-2":saved["outputs"]["TEST-2"]}});
+    fs::write(&assignments, second.to_string()).unwrap();
+    let result = run(&home, &config, &["--renderer-args"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let args: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair[0] == "--set-property" && pair[1] == "enabled=0")
+    );
+
+    saved["outputs"].as_object_mut().unwrap().remove("TEST-2");
+    saved["outputs"]["TEST-1"]["properties"]["photo"] =
+        json!({"file":temp.path().join("missing.png")});
+    fs::write(&assignments, saved.to_string()).unwrap();
+    let result = run(&home, &config, &["--renderer-args"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Cannot access file for photo"));
 }

@@ -1,4 +1,4 @@
-use wpe_gallery::{backend, browse, collections, library, media, renderer, safety};
+use wpe_gallery::{backend, browse, collections, library, media, properties, renderer, safety};
 mod grid;
 mod preferences;
 mod preview;
@@ -7,7 +7,6 @@ mod title;
 mod ui;
 mod verification;
 use anyhow::Context as _;
-use backend::ApplyBackend;
 use futures::StreamExt as _;
 use gpui::*;
 use gpui_component::{
@@ -35,6 +34,7 @@ type RendererProbeFn = dyn Fn() -> renderer::compat::RendererDiagnostic + Send +
 struct GalleryEnv {
     collections_path: PathBuf,
     preferences_path: PathBuf,
+    properties_path: PathBuf,
     assignments_path: PathBuf,
     scanner: Arc<ScanFn>,
     verifier: Arc<VerifyFn>,
@@ -46,6 +46,7 @@ impl GalleryEnv {
         Self {
             collections_path: collections::path(),
             preferences_path: Preferences::path(),
+            properties_path: properties::path(),
             assignments_path: library::config_path(),
             scanner: Arc::new(library::scan_with_cancel),
             verifier: Arc::new(verify_all),
@@ -60,6 +61,7 @@ struct Gallery {
     outputs: Vec<backend::Output>,
     output: usize,
     assignments: library::Config,
+    property_editor: ui::PropertyEditor,
     prefs: Preferences,
     env: GalleryEnv,
     // Actual sidebar width after the Kit split has laid out or clamped its panels.
@@ -140,6 +142,7 @@ actions!(
         NextOutput,
         FocusSearch,
         FocusGrid,
+        FocusProperties,
         ClearOrBlurSearch,
         ToggleFavourite,
         RefreshLibrary
@@ -254,6 +257,7 @@ impl Gallery {
                 _ => {}
             },
         );
+        let property_editor = ui::PropertyEditor::new(&env.properties_path, cx);
         let mut gallery = Self {
             items,
             skipped,
@@ -261,6 +265,7 @@ impl Gallery {
             selected,
             output: 0,
             assignments,
+            property_editor,
             sidebar_width: prefs.sidebar_width,
             prefs,
             env,
@@ -326,6 +331,7 @@ impl Gallery {
     }
 
     fn reload_external_state(&mut self, cx: &mut Context<Self>) {
+        self.property_editor.reload(&self.env.properties_path);
         self.assignments = Self::read_assignments_at(&self.env.assignments_path);
         match collections::read(&self.env.collections_path) {
             Ok(store) => {
@@ -1079,6 +1085,15 @@ impl Gallery {
             return;
         }
         let (output, id) = (output.clone(), item.id.clone());
+        let saved_changes = self.property_editor.has_draft(&id);
+        let values = match self.property_values_for_apply(selected) {
+            Ok(values) => values,
+            Err(error) => {
+                self.status = format!("{error:#}");
+                cx.notify();
+                return;
+            }
+        };
         let bg_id = id.clone();
         self.busy = true;
         self.status = "Applying wallpaper…".into();
@@ -1087,8 +1102,14 @@ impl Gallery {
         // gallery's status is only a hint and never authorizes Apply.
         let job = cx.background_executor().spawn(async move {
             backend::Platform
-                .apply(&output, &bg_id)
-                .map(|_| output.label().to_owned())
+                .apply(&output, &bg_id, &values)
+                .map(|outputs| {
+                    outputs
+                        .iter()
+                        .map(backend::Output::label)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
                 .map_err(|e| format!("{e:#}"))
         });
         cx.spawn(async move |this, cx| {
@@ -1102,6 +1123,7 @@ impl Gallery {
                 }
                 this.status = match result {
                     Ok(o) => format!("Applied to {o}"),
+                    Err(e) if saved_changes => format!("Properties saved. {e}"),
                     Err(e) => e,
                 };
                 cx.notify();
@@ -1145,7 +1167,8 @@ fn init_logging() {
     }
 }
 fn bind_gallery_keys(cx: &mut App) {
-    let gallery_keys = Some("Gallery && !Input && !Dialog && !Popover && !PopupMenu");
+    let gallery_keys =
+        Some("Gallery && !Input && !Dialog && !Popover && !PopupMenu && !WallpaperProperties");
     cx.bind_keys([
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new(
@@ -1153,6 +1176,17 @@ fn bind_gallery_keys(cx: &mut App) {
             FocusSearch,
             Some("Gallery && !Dialog && !Popover && !PopupMenu"),
         ),
+        KeyBinding::new(
+            "f6",
+            FocusProperties,
+            Some("Gallery && !Dialog && !PopupMenu"),
+        ),
+        KeyBinding::new(
+            "escape",
+            FocusGrid,
+            Some("WallpaperProperties && !PopupMenu"),
+        ),
+        KeyBinding::new("enter", FocusGrid, Some("WallpaperProperties && Input")),
         KeyBinding::new("enter", FocusGrid, Some("SearchInput && !Dialog")),
         KeyBinding::new("escape", ClearOrBlurSearch, Some("SearchInput && !Dialog")),
         KeyBinding::new("ctrl-d", ToggleFavourite, gallery_keys),
@@ -1268,7 +1302,7 @@ mod tests {
     // shadow the built-in attribute `#[gpui::test]` expands to.
     use super::{
         Arc, AtomicBool, Gallery, GalleryEnv, PathBuf, Root, Update, Verification,
-        bind_gallery_keys, browse, collections, library, media, renderer, safety, ui,
+        bind_gallery_keys, browse, collections, library, media, properties, renderer, safety, ui,
     };
     use gpui::{AppContext, Entity, TestAppContext, VisualTestContext, WindowHandle};
     use std::{cell::Cell, fs, rc::Rc};
@@ -1353,6 +1387,7 @@ mod tests {
         GalleryEnv {
             collections_path: dir.join("collections.json"),
             preferences_path: dir.join("preferences.json"),
+            properties_path: dir.join("properties.json"),
             assignments_path: dir.join("assignments.json"),
             scanner: Arc::new(|_| (Vec::new(), Vec::new())),
             // Never touch host whitelist.json, Steam libraries, or ~/.cache/wpe-gallery/hashes.v1.
@@ -1408,6 +1443,46 @@ mod tests {
         }
         sender.unbounded_send(Update::Complete).unwrap();
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn property_shortcut_edits_and_validates_without_triggering_apply(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(tmp.path());
+        let mut item = wallpaper("1001");
+        item.properties = serde_json::json!({
+            "tint": {"type": "color", "text": "Tint", "value": "0.0 0.0 0.0"},
+        });
+        let (window, gallery) = open_gallery(cx, vec![item], Vec::new(), Some(0), env.clone());
+        mark_all_safe(cx, window, &gallery, 1);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.simulate_keystrokes("f6 ctrl-a");
+        view.simulate_keystrokes("i n v a l i d enter");
+        gallery.read_with(&view, |g, _| {
+            assert!(!g.busy);
+            assert!(g.status.is_empty());
+        });
+        assert!(
+            gallery
+                .update(&mut view, |g, _| g.property_values_for_apply(0))
+                .is_err()
+        );
+        assert!(!env.properties_path.exists());
+
+        view.simulate_keystrokes("f6 tab ctrl-a # f f 0 0 0 0 escape");
+        let values = gallery
+            .update(&mut view, |g, _| g.property_values_for_apply(0))
+            .unwrap();
+        assert_eq!(values["tint"], "1.0 0.0 0.0");
+        assert_eq!(
+            properties::read(&env.properties_path).unwrap().get("1001"),
+            Some(&values)
+        );
+        window
+            .update(&mut view, |_, window, cx| {
+                assert!(gallery.read(cx).focus.is_focused(window));
+            })
+            .unwrap();
     }
 
     // Results produced on another thread while the window is idle must reach
