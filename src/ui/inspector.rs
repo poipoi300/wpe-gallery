@@ -46,7 +46,7 @@ impl Gallery {
             })
             .icon(IconName::PanelBottom)
             .dropdown_caret(true)
-            .disabled(self.busy)
+            .disabled(self.manual_change_busy())
             .dropdown_menu_with_anchor(Corner::TopRight, move |mut menu, _, cx| {
                 if let Some(gallery) = gallery.upgrade() {
                     let state = gallery.read(cx);
@@ -89,11 +89,11 @@ impl Gallery {
                         let gallery = gallery.downgrade();
                         menu = menu.item(
                             PopupMenuItem::new(title)
-                                .checked(mode == state.display_mode)
+                                .checked(mode == state.display_mode())
                                 .disabled(mode.is_some() && state.outputs.len() < 2)
                                 .on_click(move |_, window, cx| {
                                     _ = gallery.update(cx, |this, cx| {
-                                        this.display_mode = mode;
+                                        this.display_mode_draft = Some(mode);
                                         this.focus.focus(window);
                                         cx.notify();
                                     });
@@ -216,6 +216,7 @@ impl Gallery {
                 let reload_view = view.downgrade();
                 let motion_view = view.downgrade();
                 let playback_view = view.downgrade();
+                let automation_view = view.downgrade();
                 let popover = cx.weak_entity();
                 v_flex()
                     .w(px(232.))
@@ -293,18 +294,34 @@ impl Gallery {
                             ),
                     )
                     .when(cfg!(target_os = "linux"), |settings| {
-                        settings.child(
-                            Button::new("playback-settings")
-                                .small()
-                                .label("Wallpaper playback…")
-                                .tooltip("Wallpaper playback settings (Ctrl+Shift+P)")
-                                .on_click(move |_, window, cx| {
-                                    _ = popover.update(cx, |state, cx| state.dismiss(window, cx));
-                                    _ = playback_view.update(cx, |this, cx| {
-                                        this.open_playback_settings(window, cx);
-                                    });
-                                }),
-                        )
+                        let automation_popover = popover.clone();
+                        settings
+                            .child(
+                                Button::new("automation-settings")
+                                    .small()
+                                    .label("Playlists and schedules…")
+                                    .tooltip("Playlists and schedules (Ctrl+Shift+L)")
+                                    .on_click(move |_, window, cx| {
+                                        _ = automation_popover
+                                            .update(cx, |state, cx| state.dismiss(window, cx));
+                                        _ = automation_view.update(cx, |this, cx| {
+                                            this.open_automation(window, cx)
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("playback-settings")
+                                    .small()
+                                    .label("Wallpaper playback…")
+                                    .tooltip("Wallpaper playback settings (Ctrl+Shift+P)")
+                                    .on_click(move |_, window, cx| {
+                                        _ = popover
+                                            .update(cx, |state, cx| state.dismiss(window, cx));
+                                        _ = playback_view.update(cx, |this, cx| {
+                                            this.open_playback_settings(window, cx);
+                                        });
+                                    }),
+                            )
                     })
             })
     }
@@ -402,6 +419,19 @@ impl Gallery {
         )
     }
 
+    fn stop_control(&self, cx: &mut Context<Self>) -> Div {
+        h_flex()
+            .justify_between()
+            .gap_2()
+            .child(muted("Automation running"))
+            .child(
+                Button::new("stop-automation-footer")
+                    .small()
+                    .label("Stop")
+                    .on_click(cx.listener(|this, _, _, cx| this.stop_automation(cx))),
+            )
+    }
+
     pub(super) fn details(&self, cx: &mut Context<Self>) -> Div {
         let pane = v_flex()
             .relative()
@@ -423,6 +453,9 @@ impl Gallery {
                     .p_5()
                     .gap_2()
                     .child(muted("Select a wallpaper to inspect it."))
+                    .when(self.automation_running(), |body| {
+                        body.child(self.stop_control(cx))
+                    })
                     .when(!self.status.is_empty(), |s| {
                         s.child(muted(self.status.clone()).text_xs())
                     }),
@@ -708,7 +741,7 @@ impl Gallery {
                         )
                     }),
             );
-        let shared = self.display_mode.is_none()
+        let shared = self.display_mode().is_none()
             && self.selected_output().is_some_and(|target| {
                 self.outputs.iter().any(|output| {
                     output.name != target.name
@@ -744,23 +777,26 @@ impl Gallery {
             .when(!self.status.is_empty(), |s| {
                 s.child(muted(self.status.clone()))
             })
+            .when(self.automation_running(), |footer| {
+                footer.child(self.stop_control(cx))
+            })
             .child(
                 Button::new("apply")
                     .primary()
                     .large()
                     .w_full()
                     .when(
-                        !self.busy
+                        !self.manual_change_busy()
                             && self.selected_output().is_some()
-                            && (self.display_mode.is_none() || self.outputs.len() >= 2),
+                            && (self.display_mode().is_none() || self.outputs.len() >= 2),
                         |button| button.icon(IconName::Check),
                     )
-                    .label(if self.busy {
+                    .label(if self.manual_change_busy() {
                         "Applying…".to_owned()
-                    } else if self.display_mode.is_some() && self.outputs.len() < 2 {
+                    } else if self.display_mode().is_some() && self.outputs.len() < 2 {
                         "Connect another display".to_owned()
                     } else {
-                        self.display_mode.map_or_else(
+                        self.display_mode().map_or_else(
                             || {
                                 self.selected_output().map_or_else(
                                     || "Apply wallpaper".into(),
@@ -780,10 +816,10 @@ impl Gallery {
                         )
                     })
                     .disabled(
-                        self.busy
+                        self.manual_change_busy()
                             || !applicable
                             || self.selected_output().is_none()
-                            || (self.display_mode.is_some() && self.outputs.len() < 2)
+                            || (self.display_mode().is_some() && self.outputs.len() < 2)
                             || self.properties_invalid(item),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),

@@ -52,7 +52,115 @@ pub struct SupervisorStatus {
 pub struct ApplyRequest {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected: Option<ExpectedApply>,
+    pub expected: Option<RequestedApply>,
+}
+
+/// The guarded wire shape is distinct so an older supervisor cannot commit
+/// an automatic request whose permit it does not understand.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RequestedApply {
+    Automatic {
+        permit: String,
+        staged: ExpectedApply,
+    },
+    Manual(ExpectedApply),
+}
+
+impl RequestedApply {
+    pub(super) fn into_staged(self) -> ExpectedApply {
+        match self {
+            Self::Automatic { staged, .. } | Self::Manual(staged) => staged,
+        }
+    }
+}
+
+pub struct ApplyPermit {
+    #[cfg(unix)]
+    dir: runtime_store::RuntimeDir,
+    #[cfg(unix)]
+    lock: Option<std::fs::File>,
+    key: ApplyPermitKey,
+}
+
+#[derive(Clone)]
+pub struct ApplyPermitKey {
+    pub(crate) token: String,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ApplyPermitKey {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+}
+
+impl ApplyPermit {
+    pub fn new() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            let dir = runtime_store::RuntimeDir::open(true)?
+                .context("The renderer runtime directory is unavailable.")?;
+            Self::create(dir)
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("Automatic Apply requires Linux Wayland.")
+    }
+
+    #[cfg(unix)]
+    fn create(dir: runtime_store::RuntimeDir) -> Result<Self> {
+        let token = new_request_id();
+        let name = permit_name(&token).context("Invalid Apply permit ID.")?;
+        dir.write_atomic(&name, b"")?;
+        let lock = dir
+            .open_regular(&name)?
+            .context("The Apply permit file disappeared.")?;
+        lock.try_lock().context("Lock the Apply permit")?;
+        Ok(Self {
+            dir,
+            lock: Some(lock),
+            key: ApplyPermitKey {
+                token,
+                stopped: Default::default(),
+            },
+        })
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn test_at(runtime: &std::path::Path) -> Result<Self> {
+        Self::create(runtime_store::RuntimeDir::open_in(runtime, true)?.unwrap())
+    }
+
+    pub fn key(&self) -> ApplyPermitKey {
+        self.key.clone()
+    }
+}
+
+impl Drop for ApplyPermit {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            // Closing the handle revokes the permit even if unlink fails.
+            drop(self.lock.take());
+            if let Some(name) = permit_name(&self.key.token) {
+                self.dir.remove(&name);
+            }
+        }
+        self.key.stopped.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(unix)]
+fn permit_name(token: &str) -> Option<std::ffi::CString> {
+    if token.is_empty()
+        || token.len() > 128
+        || !token
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'-')
+    {
+        return None;
+    }
+    std::ffi::CString::new(format!("apply-permit-{token}")).ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,7 +367,7 @@ mod runtime_store {
             Ok(Some(Self(sub_fd)))
         }
 
-        pub fn read_bytes(&self, name: &CStr) -> Result<Option<Vec<u8>>> {
+        pub fn open_regular(&self, name: &CStr) -> Result<Option<File>> {
             // SAFETY: O_NOFOLLOW rejects symlinks; O_NONBLOCK avoids blocking on FIFOs.
             let fd = unsafe {
                 libc::openat(
@@ -282,6 +390,13 @@ mod runtime_store {
                 meta.is_file() && meta.uid() == euid(),
                 "runtime status file must be a user-owned regular file"
             );
+            Ok(Some(file))
+        }
+
+        pub fn read_bytes(&self, name: &CStr) -> Result<Option<Vec<u8>>> {
+            let Some(file) = self.open_regular(name)? else {
+                return Ok(None);
+            };
             let mut bytes = Vec::new();
             file.take(MAX_RUNTIME_BYTES + 1).read_to_end(&mut bytes)?;
             ensure!(
@@ -399,7 +514,7 @@ pub fn read_live_supervisor_status() -> Option<SupervisorStatus> {
 }
 
 #[cfg(unix)]
-pub(crate) fn write_apply_request(id: &str, expected: Option<ExpectedApply>) -> Result<()> {
+pub(crate) fn write_apply_request(id: &str, expected: Option<RequestedApply>) -> Result<()> {
     #[cfg(target_os = "linux")]
     ensure!(
         read_apply_request().is_none(),
@@ -415,7 +530,7 @@ pub(crate) fn write_apply_request(id: &str, expected: Option<ExpectedApply>) -> 
 }
 
 #[cfg(not(unix))]
-pub(crate) fn write_apply_request(_id: &str, _expected: Option<ExpectedApply>) -> Result<()> {
+pub(crate) fn write_apply_request(_id: &str, _expected: Option<RequestedApply>) -> Result<()> {
     Ok(())
 }
 
@@ -441,13 +556,31 @@ pub(crate) fn clear_apply_request_if(_id: &str) {}
 #[cfg(target_os = "linux")]
 pub(crate) fn read_apply_request() -> Option<ApplyRequest> {
     let dir = runtime_store::RuntimeDir::open(false).ok()??;
+    read_apply_request_in(&dir)
+}
+
+#[cfg(target_os = "linux")]
+fn read_apply_request_in(dir: &runtime_store::RuntimeDir) -> Option<ApplyRequest> {
     let bytes = dir.read_bytes(REQUEST_FILE).ok()??;
     let request: ApplyRequest = serde_json::from_slice(&bytes).ok()?;
-    request
-        .expected
-        .as_ref()
-        .is_none_or(|expected| process_alive(expected.owner))
-        .then_some(request)
+    let current = match &request.expected {
+        Some(RequestedApply::Automatic { permit, staged }) => {
+            process_alive(staged.owner)
+                && permit_name(permit)
+                    .and_then(|name| dir.open_regular(&name).ok().flatten())
+                    .is_some_and(|file| {
+                        // Readers probe with shared locks so they cannot
+                        // mistake another reader for the exclusive holder.
+                        matches!(
+                            file.try_lock_shared(),
+                            Err(std::fs::TryLockError::WouldBlock)
+                        )
+                    })
+        }
+        Some(RequestedApply::Manual(staged)) => process_alive(staged.owner),
+        None => true,
+    };
+    current.then_some(request)
 }
 
 #[cfg(target_os = "linux")]
@@ -1118,6 +1251,62 @@ mod tests {
             kind: "scene".into(),
             properties: Arc::new(serde_json::Value::Null),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopped_automatic_request_expires_before_reload_returns() {
+        let runtime = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let dir = runtime_store::RuntimeDir::open_in(runtime.path(), true)
+            .unwrap()
+            .unwrap();
+        let path = runtime.path().join("assignments.json");
+        let before = by_connector("DP-1", "111");
+        library::write_config(&path, &before).unwrap();
+        let permit = ApplyPermit::test_at(runtime.path()).unwrap();
+        let key = permit.key();
+        let request = ApplyRequest {
+            id: "fixture".into(),
+            expected: Some(RequestedApply::Automatic {
+                permit: key.token.clone(),
+                staged: ExpectedApply {
+                    assignments: by_connector("DP-1", "222"),
+                    targets: vec![output("DP-1", None)],
+                    owner: current_process_id(),
+                    config_path: path.clone(),
+                    original_revision: config_revision(Some(&before)).unwrap(),
+                },
+            }),
+        };
+        let bytes = serde_json::to_vec(&request).unwrap();
+        // Old launchers expect the assignment payload directly under "expected".
+        assert!(
+            serde_json::from_value::<ExpectedApply>(
+                serde_json::to_value(&request.expected).unwrap()
+            )
+            .is_err()
+        );
+        dir.write_atomic(REQUEST_FILE, &bytes).unwrap();
+        assert_eq!(read_apply_request_in(&dir), Some(request));
+        use std::os::unix::fs::PermissionsExt as _;
+        let runtime_subdir = runtime.path().join("wpe-gallery");
+        let marker = permit_name(&key.token).unwrap();
+        std::fs::set_permissions(&runtime_subdir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        drop(permit); // No worker or reload result has cleared the request.
+        std::fs::set_permissions(&runtime_subdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Even on runners that can unlink from a read-only directory, exercise
+        // the supervisor with a stale marker on disk.
+        if dir.read_bytes(&marker).unwrap().is_none() {
+            dir.write_atomic(&marker, b"").unwrap();
+        }
+        assert!(key.cancelled());
+        let _lock = library::lock_config(&path).unwrap();
+        assert!(dir.read_bytes(REQUEST_FILE).unwrap().is_some());
+        assert!(read_apply_request_in(&dir).is_none());
+        assert_eq!(library::load_config(&path).unwrap(), before);
     }
 
     #[test]

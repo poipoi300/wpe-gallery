@@ -7356,6 +7356,7 @@ name = "wpe-gallery"
 version = "0.2.5"
 dependencies = [
  "anyhow",
+ "chrono",
  "directories",
  "futures",
  "gpui",
@@ -7364,6 +7365,7 @@ dependencies = [
  "image",
  "libc",
  "log",
+ "rand 0.9.5",
  "serde",
  "serde_json",
  "sha2 0.10.9",

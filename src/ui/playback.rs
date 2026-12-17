@@ -1,3 +1,4 @@
+use super::dialogs::tab_within;
 use super::{WARN_FG, muted};
 use crate::Gallery;
 use gpui::{prelude::*, *};
@@ -59,29 +60,6 @@ fn choice(
                     window.refresh();
                 })
         }))
-}
-
-fn tab_within(dialog: &FocusHandle, reverse: bool, window: &mut Window, cx: &App) {
-    let mut first_outside = None;
-    loop {
-        if reverse {
-            window.focus_prev();
-        } else {
-            window.focus_next();
-        }
-        if dialog.contains_focused(window, cx) {
-            break;
-        }
-        let Some(focused) = window.focused(cx) else {
-            dialog.focus(window);
-            break;
-        };
-        if first_outside.as_ref() == Some(&focused) {
-            dialog.focus(window);
-            break;
-        }
-        first_outside.get_or_insert(focused);
-    }
 }
 
 impl Gallery {

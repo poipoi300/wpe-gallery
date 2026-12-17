@@ -398,7 +398,7 @@ pub struct DisplayGroup {
 }
 
 impl DisplayGroup {
-    fn matches_member(&self, key: &OutputKey, output: &Output) -> bool {
+    pub(crate) fn matches_member(&self, key: &OutputKey, output: &Output) -> bool {
         key.matches(output)
             && match key {
                 OutputKey::Connector(name) if !self.assignment.properties.is_empty() => {

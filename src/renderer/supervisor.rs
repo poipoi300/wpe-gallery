@@ -205,7 +205,9 @@ where
     let mut pending = match spawn(
         generation,
         request_id.clone(),
-        request.and_then(|r| r.expected),
+        request
+            .and_then(|r| r.expected)
+            .map(super::RequestedApply::into_staged),
     ) {
         Ok(instance) => Some(instance),
         Err(error) => {
@@ -280,7 +282,9 @@ where
             pending = match spawn(
                 generation,
                 request_id.clone(),
-                request.and_then(|r| r.expected),
+                request
+                    .and_then(|r| r.expected)
+                    .map(super::RequestedApply::into_staged),
             ) {
                 Ok(instance) => Some(instance),
                 Err(error) => {
@@ -590,13 +594,13 @@ fn spawn_renderer(
         instance.validate_ready = Some(Box::new(move || {
             if let Some(expected) = expected {
                 let _lock = crate::library::lock_config(&crate::library::config_path())?;
+                expected.validate_config()?;
+                validate_replacement(&targets, crate::backend::discover)?;
                 anyhow::ensure!(
                     super::read_apply_request()
                         .is_some_and(|request| Some(request.id) == candidate_id),
                     "The Apply request expired before the replacement renderer became ready."
                 );
-                expected.validate_config()?;
-                validate_replacement(&targets, crate::backend::discover)?;
                 crate::library::write_config(&expected.config_path, &expected.assignments)?;
             } else {
                 validate_replacement(&targets, crate::backend::discover)?;

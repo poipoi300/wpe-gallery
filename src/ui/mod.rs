@@ -1,3 +1,4 @@
+mod automation;
 mod dialogs;
 mod header;
 mod inspector;
@@ -571,6 +572,15 @@ impl Render for Gallery {
             }))
             .on_action(cx.listener(|this, _: &OpenPlaybackSettings, window, cx| {
                 this.open_playback_settings(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenAutomation, window, cx| {
+                this.open_automation(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextPlaylistWallpaper, _, cx| {
+                this.next_playlist_wallpaper(cx);
+            }))
+            .on_action(cx.listener(|this, _: &RestoreShortcutProfile, _, cx| {
+                this.restore_shortcut_profile(cx);
             }))
             .child(
                 img(surface::grain())
