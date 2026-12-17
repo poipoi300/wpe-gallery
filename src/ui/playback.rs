@@ -56,7 +56,10 @@ fn choice<T: Copy + PartialEq + 'static>(
         }))
 }
 
-fn open_playback_dialog(
+/// Opens a dialog that keeps Tab inside it. Over another dialog, closing it
+/// returns focus to the control that opened it.
+pub(super) fn open_playback_dialog(
+    title: &'static str,
     window: &mut Window,
     cx: &mut App,
     build: impl Fn(Dialog, &mut Window, &mut App) -> Dialog + 'static,
@@ -65,17 +68,27 @@ fn open_playback_dialog(
     let close_guard = dialog_keys.clone();
     let dialog_focus = Rc::new(RefCell::new(None::<FocusHandle>));
     let initial_focus = dialog_focus.clone();
+    // Kit restores focus only when the last dialog closes.
+    let opener = window
+        .has_active_dialog(cx)
+        .then(|| window.focused(cx))
+        .flatten();
     window.open_dialog(cx, move |dialog, window, cx| {
         let root_focused = initial_focus
             .borrow()
             .as_ref()
             .is_some_and(|focus| focus.is_focused(window));
         let dialog = dialog
-            .title("Wallpaper playback")
+            .title(title)
             .when(root_focused, |dialog| dialog.border_color(rgb(PEARL)));
         let close_guard = close_guard.clone();
-        build(dialog, window, cx).on_close(move |_, _, _| {
+        let opener = opener.clone();
+        build(dialog, window, cx).on_close(move |_, window, cx| {
             close_guard.borrow_mut().take();
+            if let Some(opener) = opener.clone() {
+                // After Kit focuses the dialog below.
+                window.defer(cx, move |window, _| opener.focus(window));
+            }
         })
     });
     if let Some(focus) = window.focused(cx) {
@@ -111,7 +124,7 @@ impl Gallery {
             Ok(settings) => settings,
             Err(error) => {
                 let message = format!("Cannot read {}: {error:#}", path.display());
-                open_playback_dialog(window, cx, move |dialog, _, _| {
+                open_playback_dialog("Wallpaper playback", window, cx, move |dialog, _, _| {
                     dialog.alert().child(muted(message.clone()))
                 });
                 return;
@@ -123,6 +136,8 @@ impl Gallery {
         let support = Rc::new(RefCell::new(None));
         let probe_state = support.clone();
         let probe = self.env.playback_probe.clone();
+        #[cfg(target_os = "linux")]
+        let audio_probe = self.env.audio_probe.clone();
         let job = cx
             .background_executor()
             .spawn(async move { probe().map_err(|e| format!("{e:#}")) });
@@ -147,83 +162,87 @@ impl Gallery {
                 .placeholder("mpv, org.mozilla.firefox")
                 .default_value(original.ignored_fullscreen_apps.join(", "))
         });
-        open_playback_dialog(window, cx, move |dialog, window, cx| {
-            let probe = support.borrow();
-            let ready = probe.is_some();
-            let capabilities = probe
-                .as_ref()
-                .and_then(|result| result.as_ref().ok())
-                .copied()
-                .unwrap_or_default();
-            let ignore_enabled =
-                capabilities.ignore_app && draft.borrow().pauses_for_fullscreen(capabilities);
-            // The volume field is read on each render, so typing refreshes this.
-            let audible = capabilities.volume
-                && volume
+        open_playback_dialog(
+            "Wallpaper playback",
+            window,
+            cx,
+            move |dialog, window, cx| {
+                let probe = support.borrow();
+                let ready = probe.is_some();
+                let capabilities = probe
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .copied()
+                    .unwrap_or_default();
+                let ignore_enabled =
+                    capabilities.ignore_app && draft.borrow().pauses_for_fullscreen(capabilities);
+                // The volume field is read on each render, so typing refreshes this.
+                let audible = capabilities.volume
+                    && volume
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .parse::<u8>()
+                        .is_ok_and(|volume| volume > 0);
+                // Kit's disabled inputs retain their tab stops.
+                fps.read(cx).focus_handle(cx).tab_stop(capabilities.fps);
+                volume
                     .read(cx)
-                    .value()
-                    .trim()
-                    .parse::<u8>()
-                    .is_ok_and(|volume| volume > 0);
-            // Kit's disabled inputs retain their tab stops.
-            fps.read(cx).focus_handle(cx).tab_stop(capabilities.fps);
-            volume
-                .read(cx)
-                .focus_handle(cx)
-                .tab_stop(capabilities.volume);
-            ignored.read(cx).focus_handle(cx).tab_stop(ignore_enabled);
-            let probe_status = match probe.as_ref() {
-                None => Some("Checking renderer options…".into()),
-                Some(Err(message)) => Some(message.clone()),
-                Some(Ok(_)) => None,
-            };
-            let hint = |supported, text| {
-                if supported {
-                    text
-                } else {
-                    "Unavailable with this renderer."
-                }
-            };
-            let fps_field = row(
-                "Frame limit (FPS)",
-                hint(capabilities.fps, "Blank uses WPE_FPS, or 30 if unset."),
-                div()
-                    .w(px(120.))
-                    .child(Input::new(&fps).small().disabled(!capabilities.fps)),
-            );
-            let decoding_field = row(
-                "Video decoding",
-                hint(
-                    capabilities.hwdec,
-                    "Video wallpapers only. Software uses more CPU.",
-                ),
-                choice(
-                    "video-decoding",
-                    &[
-                        ("Automatic", VideoDecoding::Auto),
-                        ("NVIDIA", VideoDecoding::NvdecCopy),
-                        ("Software", VideoDecoding::Software),
-                    ],
-                    &draft,
-                    |s| &mut s.video_decoding,
-                    capabilities.hwdec,
-                ),
-            );
-            let fullscreen_field = row(
-                "Fullscreen apps",
-                hint(
-                    capabilities.fullscreen,
-                    "Pause for active fullscreen apps on supported compositors.",
-                ),
-                choice(
-                    "fullscreen-pause",
-                    &[("Pause", false), ("Keep playing", true)],
-                    &draft,
-                    |s| &mut s.keep_playing_fullscreen,
-                    capabilities.fullscreen,
-                ),
-            );
-            let ignored_field = v_flex()
+                    .focus_handle(cx)
+                    .tab_stop(capabilities.volume);
+                ignored.read(cx).focus_handle(cx).tab_stop(ignore_enabled);
+                let probe_status = match probe.as_ref() {
+                    None => Some("Checking renderer options…".into()),
+                    Some(Err(message)) => Some(message.clone()),
+                    Some(Ok(_)) => None,
+                };
+                let hint = |supported, text| {
+                    if supported {
+                        text
+                    } else {
+                        "Unavailable with this renderer."
+                    }
+                };
+                let fps_field = row(
+                    "Frame limit (FPS)",
+                    hint(capabilities.fps, "Blank uses WPE_FPS, or 30 if unset."),
+                    div()
+                        .w(px(120.))
+                        .child(Input::new(&fps).small().disabled(!capabilities.fps)),
+                );
+                let decoding_field = row(
+                    "Video decoding",
+                    hint(
+                        capabilities.hwdec,
+                        "Video wallpapers only. Software uses more CPU.",
+                    ),
+                    choice(
+                        "video-decoding",
+                        &[
+                            ("Automatic", VideoDecoding::Auto),
+                            ("NVIDIA", VideoDecoding::NvdecCopy),
+                            ("Software", VideoDecoding::Software),
+                        ],
+                        &draft,
+                        |s| &mut s.video_decoding,
+                        capabilities.hwdec,
+                    ),
+                );
+                let fullscreen_field = row(
+                    "Fullscreen apps",
+                    hint(
+                        capabilities.fullscreen,
+                        "Pause for active fullscreen apps on supported compositors.",
+                    ),
+                    choice(
+                        "fullscreen-pause",
+                        &[("Pause", false), ("Keep playing", true)],
+                        &draft,
+                        |s| &mut s.keep_playing_fullscreen,
+                        capabilities.fullscreen,
+                    ),
+                );
+                let ignored_field = v_flex()
                 .gap_1()
                 .child(Label::new("Ignore fullscreen apps").text_sm().font_semibold())
                 .child(
@@ -245,81 +264,100 @@ impl Gallery {
                             .child(Input::new(&ignored).small().disabled(!ignore_enabled)),
                     ),
                 );
-            let particles_field = row(
-                "Scene particles",
-                hint(
-                    capabilities.particles,
-                    "Hide particles to reduce scene work.",
-                ),
-                choice(
-                    "scene-particles",
-                    &[("Show", false), ("Hide", true)],
-                    &draft,
-                    |s| &mut s.disable_particles,
-                    capabilities.particles,
-                ),
-            );
-            let volume_field = row(
-                "Scene and video volume (%)",
-                hint(
-                    capabilities.volume,
-                    "0 requests mute. Older renderers can still play video sound.",
-                ),
-                div()
-                    .w(px(120.))
-                    .child(Input::new(&volume).small().disabled(!capabilities.volume)),
-            );
-            let automute_field = row(
-                "Other apps’ sound",
-                if !capabilities.automute || !capabilities.volume {
-                    "Unavailable with this renderer."
-                } else if !audible {
-                    "Applies when Scene and video volume is above 0."
-                } else {
-                    "Mute while another app has an unmuted audio stream, even a paused one."
-                },
-                choice(
-                    "other-apps-sound",
-                    &[("Mute", false), ("Keep sound", true)],
-                    &draft,
-                    |s| &mut s.keep_sound_with_other_audio,
-                    capabilities.automute && audible,
-                ),
-            );
-            let audio_field = row(
-                "Audio processing",
-                hint(
-                    capabilities.audio_processing,
-                    "Reacts to the renderer’s automatic audio source.",
-                ),
-                choice(
-                    "audio-processing",
-                    &[("Default", false), ("Off", true)],
-                    &draft,
-                    |s| &mut s.disable_audio_processing,
-                    capabilities.audio_processing,
-                ),
-            )
-            .key_context("PlaybackAudioProcessing");
-            let reset_draft = draft.clone();
-            let reset_fps = fps.clone();
-            let reset_volume = volume.clone();
-            let reset_ignored = ignored.clone();
-            let reset_error = error.clone();
-            let save_draft = draft.clone();
-            let save_error = error.clone();
-            let save_fps = fps.clone();
-            let save_volume = volume.clone();
-            let save_ignored = ignored.clone();
-            let path = path.clone();
-            let original = original.clone();
-            let height = window.viewport_size().height;
-            let compact = height < px(640.);
-            // Room for the probe status line and an error of up to two lines.
-            let status_space = px(32.) * usize::from(probe_status.is_some())
-                + px(56.) * usize::from(error.borrow().is_some());
+                let particles_field = row(
+                    "Scene particles",
+                    hint(
+                        capabilities.particles,
+                        "Hide particles to reduce scene work.",
+                    ),
+                    choice(
+                        "scene-particles",
+                        &[("Show", false), ("Hide", true)],
+                        &draft,
+                        |s| &mut s.disable_particles,
+                        capabilities.particles,
+                    ),
+                );
+                let volume_field = row(
+                    "Scene and video volume (%)",
+                    hint(
+                        capabilities.volume,
+                        "0 requests mute. Older renderers can still play video sound.",
+                    ),
+                    div()
+                        .w(px(120.))
+                        .child(Input::new(&volume).small().disabled(!capabilities.volume)),
+                );
+                let automute_field = row(
+                    "Other apps’ sound",
+                    if !capabilities.automute || !capabilities.volume {
+                        "Unavailable with this renderer."
+                    } else if !audible {
+                        "Applies when Scene and video volume is above 0."
+                    } else {
+                        "Mute while another app has an audio stream open, even a paused or muted one."
+                    },
+                    choice(
+                        "other-apps-sound",
+                        &[("Mute", false), ("Keep sound", true)],
+                        &draft,
+                        |s| &mut s.keep_sound_with_other_audio,
+                        capabilities.automute && audible,
+                    ),
+                );
+                let audio_field = row(
+                    "Audio processing",
+                    hint(
+                        capabilities.audio_processing,
+                        "Reacts to the renderer’s automatic audio source.",
+                    ),
+                    choice(
+                        "audio-processing",
+                        &[("Default", false), ("Off", true)],
+                        &draft,
+                        |s| &mut s.disable_audio_processing,
+                        capabilities.audio_processing,
+                    ),
+                )
+                .key_context("PlaybackAudioProcessing");
+                #[cfg(target_os = "linux")]
+                let live_field = {
+                    let probe = audio_probe.clone();
+                    row(
+                        "Live audio",
+                        "See whether the wallpaper is playing sound, and why not.",
+                        Button::new("playback-live-audio")
+                            .small()
+                            .label("Check live audio…")
+                            .on_click(move |_, window, cx| {
+                                super::audio::open_live_audio(probe.clone(), window, cx)
+                            }),
+                    )
+                    .key_context("PlaybackLiveAudio")
+                };
+                #[cfg(not(target_os = "linux"))]
+                let live_field = div();
+                let reset_draft = draft.clone();
+                let reset_fps = fps.clone();
+                let reset_volume = volume.clone();
+                let reset_ignored = ignored.clone();
+                let reset_error = error.clone();
+                let save_draft = draft.clone();
+                let save_error = error.clone();
+                let save_fps = fps.clone();
+                let save_volume = volume.clone();
+                let save_ignored = ignored.clone();
+                let path = path.clone();
+                let original = original.clone();
+                let height = window.viewport_size().height;
+                let compact = height < px(640.);
+                // Room for the probe status line, an error of up to two lines and
+                // the Live audio row.
+                let status_space = px(32.) * usize::from(probe_status.is_some())
+                    + px(56.) * usize::from(error.borrow().is_some())
+                    + px(56.) * usize::from(cfg!(target_os = "linux"));
 
-            dialog.width(px(488.))
+                dialog.width(px(488.))
                 .when(compact, |dialog| dialog.margin_top(px(12.)))
                 .confirm()
                 .button_props(DialogButtonProps::default().ok_text("Save settings").cancel_text("Cancel"))
@@ -359,6 +397,8 @@ impl Gallery {
                                 .child(automute_field)
                                 .child(audio_field),
                         )
+                        // Outside the scrolling options so it is always in view.
+                        .child(live_field)
                         .child(muted("Live pause, resume and stop, battery and focus pause rules, and audio source selection are unavailable with this renderer.").text_xs())
                         .when_some(error.borrow().clone(), |body, message| {
                             body.child(Label::new(message).text_sm().text_color(rgb(WARN_FG)))
@@ -386,6 +426,7 @@ impl Gallery {
                         }
                     }
                 })
-        });
+            },
+        );
     }
 }

@@ -14,6 +14,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(target_os = "linux")]
+pub mod audio;
+#[cfg(target_os = "linux")]
+mod bounded;
 pub mod compat;
 pub mod playback;
 #[cfg(target_os = "linux")]
@@ -206,17 +210,35 @@ pub fn new_request_id() -> String {
     format!("{}-{nanos}-{seq}", std::process::id())
 }
 
+/// Fields of `/proc/<pid>/stat` used here.
+#[cfg(target_os = "linux")]
+pub(crate) struct ProcStat {
+    pub ppid: u32,
+    pub start_time: u64,
+    /// A zombie or dead process.
+    pub exited: bool,
+}
+
+/// Parses `/proc/<pid>/stat`; the command name may contain `)` and spaces.
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_proc_stat(stat: &str) -> Option<ProcStat> {
+    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+    // Field 3 is `state`, field 4 `ppid` and field 22 `starttime`.
+    let state = fields.next()?;
+    let ppid = fields.next()?.parse().ok()?;
+    let start_time = fields.nth(17)?.parse().ok()?;
+    Some(ProcStat {
+        ppid,
+        start_time,
+        exited: matches!(state, "Z" | "X"),
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn proc_start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after = stat.rsplit_once(')')?.1.trim_start();
-    let mut fields = after.split_ascii_whitespace();
-    let state = fields.next()?;
-    if matches!(state, "Z" | "X") {
-        return None;
-    }
-    // Field 3 is `state` (already consumed); field 22 is `starttime`.
-    fields.nth(18)?.parse().ok()
+    let stat = parse_proc_stat(&stat)?;
+    (!stat.exited).then_some(stat.start_time)
 }
 
 #[cfg(target_os = "linux")]

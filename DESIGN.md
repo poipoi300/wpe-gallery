@@ -69,6 +69,8 @@ button, and Escape returns focus to the gallery.
 
 Wallpaper playback uses a dialog with labeled fields, plain-language control states and a separate Save action. Its text states when settings take effect and identifies options unavailable with the installed renderer. A control that another setting makes irrelevant stays in place, disabled, with a hint naming that setting. The playable-content gate remains at Apply.
 
+A Live audio row stays in view below the scrolling playback options. Its button opens a second dialog over the first that reports the running wallpaper's sound in plain sentences, with a Check again action. Escape closes only that dialog and returns focus to its button. When there is no report, for example because nothing is running, a warning-coloured message says why.
+
 Playlists and schedules opens from the gear. Its dialog has Playlists, Schedules
 and Application rules tabs, a persistent shortcut profile picker, and separate
 Save and Start controls. Ordered entries have named move and remove buttons.

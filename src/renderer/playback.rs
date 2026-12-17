@@ -1,6 +1,6 @@
 //! Saved launch options. The renderer still receives only verified assignments.
 use crate::{APP_ID, library};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -354,72 +354,34 @@ impl Capabilities {
 
 #[cfg(target_os = "linux")]
 fn probe_help(path: &Path) -> Result<Capabilities> {
-    use std::{
-        io::Read,
-        os::{
-            fd::OwnedFd,
-            unix::{net::UnixStream, process::CommandExt},
-        },
-        process::{Command, Stdio},
-        time::{Duration, Instant},
-    };
+    use super::bounded::{self, RunError};
+    use std::{process::Command, time::Duration};
 
     const MAX_HELP: usize = 64 * 1024;
-    let (mut reader, writer) = UnixStream::pair()?;
-    let mut child = Command::new(path)
+    let mut command = Command::new(path);
+    command
         .arg("--help")
         .current_dir("/")
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(OwnedFd::from(writer))
-        .process_group(0)
-        .spawn()
-        .context("Cannot check installed renderer options")?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let result = (|| {
-        let mut help = Vec::new();
-        let mut chunk = [0; 4096];
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            ensure!(!remaining.is_zero(), "Renderer help timed out");
-            reader.set_read_timeout(Some(remaining))?;
-            let size = reader
-                .read(&mut chunk)
-                .context("Cannot read renderer help within the probe budget")?;
-            if size == 0 {
-                break;
+        .env("PATH", "/usr/bin:/bin");
+    let finished =
+        bounded::run(command, Duration::from_secs(2), MAX_HELP).map_err(|error| match error {
+            RunError::Spawn(error) => {
+                anyhow::Error::new(error).context("Cannot check installed renderer options")
             }
-            ensure!(
-                help.len() + size <= MAX_HELP,
-                "Renderer help exceeded 64 KiB"
-            );
-            help.extend_from_slice(&chunk[..size]);
-        }
-        let help = std::str::from_utf8(&help)?;
-        while Instant::now() < deadline {
-            if let Some(status) = child.try_wait()? {
-                return Ok((status, Capabilities::from_help(help)));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        anyhow::bail!("Renderer help timed out")
-    })();
-    match result {
-        Ok((status, capabilities)) => {
-            ensure!(status.success(), "Renderer help exited with {status}");
-            Ok(capabilities)
-        }
-        Err(error) => {
-            // This group belongs only to this invocation, including wrapper children.
-            unsafe {
-                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-            }
-            let _ = child.wait();
-            Err(error)
-        }
-    }
+            RunError::TooLarge => anyhow::anyhow!("Renderer help exceeded 64 KiB"),
+            RunError::TimedOut => anyhow::anyhow!("Renderer help timed out"),
+            RunError::Io(error) => anyhow::Error::new(error)
+                .context("Cannot read renderer help within the probe budget"),
+        })?;
+    ensure!(
+        finished.status.success(),
+        "Renderer help exited with {}",
+        finished.status
+    );
+    Ok(Capabilities::from_help(std::str::from_utf8(
+        &finished.stdout,
+    )?))
 }
 
 pub(super) fn launch_arguments(launching: bool) -> Result<Vec<String>> {

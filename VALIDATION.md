@@ -268,6 +268,81 @@ settings.
   volume support, and the launcher's argument preview. A hostile file falls
   back to the defaults and is left byte-identical.
 
+## Issue #6 live audio diagnostics
+
+- Sandbox: every process ran under bubblewrap 0.13.1 with an empty `/run`,
+  no network, its own PID and IPC namespaces, and only `/dev/dri` from the
+  host's devices. `XDG_RUNTIME_DIR`, `HOME`, `XDG_CONFIG_HOME` and the D-Bus
+  session were private. The bus config had no service directories. PipeWire
+  1.6.12, WirePlumber 0.5.21 and pipewire-pulse ran there. WirePlumber had
+  ALSA, ALSA MIDI, Bluetooth, Bluetooth MIDI, V4L2 and libcamera monitoring
+  off, along with logind support and seat monitoring. A null sink
+  `agent-test` (Agent-Test-Null) was the default. The only sink was
+  `agent-test` and the only source was its monitor. `pw-dump` showed no ALSA,
+  V4L2, libcamera or Bluetooth nodes, and `/dev/snd` did not exist.
+- Audit, run with the wallpaper playing and again after the GUI checks:
+  every process's `HOME`, `XDG_RUNTIME_DIR`, D-Bus, Pulse and PipeWire
+  variables pointed into the run directory. No process had `DISPLAY`,
+  `NIRI_SOCKET`, an accessibility bus or an SSH agent. No process held a
+  sound or video device. Every Unix socket path was inside the run
+  directory, every socket peer was a process in the sandbox, and there were
+  no TCP or UDP sockets. A decoy process with the real `HOME` and a socket
+  outside the run directory were both caught.
+- Real `wpe-gallery-launch` and linux-wallpaperengine `r643.a0ddce58-2` on
+  private headless Sway 1.12 at 1280×800, using Radeon `renderD129`. The
+  scene was the synthetic `spectrum` scene with a looping 440 Hz tone added.
+  It declares audio processing, and its saved volume was 50.
+  `wpe-gallery --audio-status` reported:
+
+  | Step | Summary | Output | Records |
+  | --- | --- | --- | --- |
+  | Before the launcher | `not_running` | | |
+  | Started | Playing on Agent-Test-Null | 100%, sound now | Monitor of Agent-Test-Null |
+  | `paplay` plays a tone | Automuted by `paplay` | 100%, silent now | Monitor of Agent-Test-Null |
+  | Keep sound saved, launcher reloaded | Playing, started with `--noautomute` | 100%, sound now | |
+  | Mixer volume 40% / 60% | Playing | 40% / 60%, sound now | |
+  | Mixer mute | Muted in the system mixer | 40% / 60%, muted, silent now | |
+  | Mixer volume 0% | Mixer volume 0% | 0%, silent now | |
+  | `pactl` and `parec` not on `PATH` | `tools_missing` | | |
+  | `PULSE_SERVER` names no server | `server_unavailable` | | |
+  | Launcher stopped | `not_running` | | |
+
+  The renderer was the launcher's direct child with the expected command
+  line. Setting `PULSE_SERVER` to the private socket gave the same report.
+  In a run without the gallery window, the renderer started by the reload
+  opened its record stream. In the run above, the gallery window covered the
+  wallpaper during the reload. The new renderer's audio-processing client
+  connected, but its record stream did not open before the run ended, so the
+  later rows list no source. The report shows only record streams the server
+  lists.
+- An Opus review found that a mixer mute or 0% on one of several outputs was
+  not reported and that odd PID text was read differently from the
+  renderer. Both are fixed and covered by the tests above.
+- Two faults found by this run are fixed, with tests that failed before the
+  fix. First, apps that connect through pipewire-pulse carry the server's PID
+  in `pipewire.sec.pid`. The renderer's record stream was therefore not
+  matched to it, and the PID the app reports is used instead. Second, a
+  record stream that had not connected yet was shown as "an unknown device"
+  and is now left out.
+- `pactl` JSON from these runs is kept as unit-test fixtures, with the user
+  name and host name replaced and machine IDs and run paths removed. The tests cover matching streams to
+  renderers, the renderer's automute rule (paused and mixer-muted streams
+  count, a zero-volume stream or one with no reported PID does not, an
+  average decides between channels, and the PID is read like C `strtol`), the
+  order of causes, including a mixer mute on one of several outputs, two renderers
+  during a switch, web and video labels, levels, a fake `/proc` and stub
+  tools. They also check the helper runner, which kills a grandchild that
+  ignores SIGTERM and caps output.
+- GUI captures from the same sandbox at 1280×800 and 820×560 show the
+  automuted, uneven-volume, playing and not-running reports over the playback
+  dialog, with its footer in view. A GPUI test steps through every status,
+  checks that Tab stays in the Live audio dialog and that Escape closes only
+  that dialog, and returns focus to **Check live audio…**.
+- Not validated: web wallpaper audio, because CEF does not start with this
+  renderer (#9); video wallpaper sound, whose label is covered by unit tests
+  only; a PulseAudio daemon, which is not installed; and a mute caused by a
+  fullscreen window.
+
 ## Issue #4 playlists and schedules
 
 - Fake clocks and seeded shuffle cover ordered and randomized cycles, configured
