@@ -281,9 +281,12 @@ verified launcher reads them on the next Apply or renderer start.
 | Setting | Renderer behavior |
 | --- | --- |
 | Frame limit | `--fps`. A saved limit of 1–1000 overrides `WPE_FPS`. Leave it blank to inherit `WPE_FPS`, or 30 when unset. |
-| Fullscreen apps | `--no-fullscreen-pause` keeps playback running. The default pauses for active fullscreen apps when the compositor supports fullscreen detection and excludes the gallery. |
+| Video decoding | `--hwdec`. Automatic leaves the renderer default (`auto`). NVIDIA uses `nvdec-copy` and Software uses `no`. It affects video wallpapers only. |
 | Scene particles | `--disable-particles` skips particles in scene wallpapers. |
+| Fullscreen apps | `--no-fullscreen-pause` keeps playback running. The default pauses for active fullscreen apps when the compositor supports fullscreen detection and excludes the gallery. A pause stops the renderer on all displays. |
+| Ignore fullscreen apps | One `--fullscreen-pause-ignore-appid` per entry, up to 16. The renderer ignores a fullscreen window whose app ID contains an entry, ignoring case. Entries are 2–64 ASCII characters without spaces or commas and cannot start with `-`. The gallery is always ignored. Unused while fullscreen apps keep playing. |
 | Scene and video volume | Zero uses `--silent`. A nonzero percent maps to the renderer's `--volume` scale. Renderer automute still applies, and audio from the old and new renderer can overlap during a swap. Web wallpaper volume is outside this control. Video mute needs a renderer with the [video mute fix](https://github.com/Almamu/linux-wallpaperengine/commit/ab76bc0264bbce961bc208d74b0921d319a80782). |
+| Other apps’ sound | `--noautomute` keeps wallpaper sound while other apps play audio. By default the renderer mutes the wallpaper while another app has an unmuted audio stream, including a paused one ([renderer source](https://github.com/Almamu/linux-wallpaperengine/blob/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe/src/WallpaperEngine/Audio/Drivers/Detectors/PulseAudioPlayingDetector.cpp#L29-L32)). Applies only with a volume above 0. |
 | Audio processing | `--no-audio-processing` turns off reactions to system playback. When enabled, compatible wallpapers use the renderer's automatic audio source. The inspector shows when the wallpaper declares audio processing support. |
 
 For a wallpaper that declares audio processing, the inspector's **Wallpaper
@@ -294,10 +297,14 @@ for version-specific scene, input, audio, and web results.
 The dialog checks options advertised by the installed renderer. The launcher
 checks again before starting a renderer with saved overrides and logs each
 unsupported override it falls back from. An unreadable or incompatible playback
-file also uses the defaults and is preserved for repair. The argument preview
-prints proposed flags without invoking the renderer. Live pause, resume and stop,
-focus and battery rules, general application rules, audio source selection, and
-live audio diagnostics remain unavailable.
+file also uses the defaults and is preserved for repair. Settings are saved as
+version 2; version 1 files are read and upgraded on the next save, and older
+galleries leave a version 2 file untouched. The argument preview prints proposed
+flags without invoking the renderer.
+
+The installed renderer has no control channel for live pause, resume or stop,
+and no battery, focus-loss or audio source options, so the gallery does not
+offer them. Live audio diagnostics are not available yet.
 
 ### Web wallpaper CEF startup note
 
