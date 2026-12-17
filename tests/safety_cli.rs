@@ -144,6 +144,19 @@ fn launcher_proposes_saved_playback_rules_and_ignores_hostile_files() {
     assert_eq!(ignored, [wpe_gallery::APP_ID, "mpv", "steam_app_"]);
     assert!(args.contains(&"--noautomute".into()));
     assert!(args.windows(2).any(|pair| pair == ["--hwdec", "no"]));
+    assert!(!args.contains(&"--disable-mouse".into()));
+    assert!(!args.contains(&"--disable-parallax".into()));
+
+    // Turning the pointer off also stills scene parallax.
+    fs::write(&playback, br#"{"version":2,"disable_mouse":true}"#).unwrap();
+    let result = run(&home, &config, &["--renderer-args"]);
+    assert!(result.status.success(), "{result:?}");
+    let args: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
+    let pointer: Vec<_> = args
+        .iter()
+        .filter(|arg| arg.starts_with("--disable-"))
+        .collect();
+    assert_eq!(pointer, ["--disable-mouse", "--disable-parallax"]);
 
     // A hand-edited entry that the renderer would parse as an option.
     fs::write(

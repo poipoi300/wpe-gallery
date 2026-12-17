@@ -1574,6 +1574,8 @@ mod tests {
                     fps: true,
                     fullscreen: true,
                     particles: true,
+                    mouse: true,
+                    parallax: true,
                     volume: true,
                     audio_processing: true,
                     screen_span: true,

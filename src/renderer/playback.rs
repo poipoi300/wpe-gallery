@@ -10,6 +10,8 @@ use std::{
 const FPS: &str = "--fps";
 const FULLSCREEN: &str = "--no-fullscreen-pause";
 const PARTICLES: &str = "--disable-particles";
+const MOUSE: &str = "--disable-mouse";
+const PARALLAX: &str = "--disable-parallax";
 const VOLUME: &str = "--volume";
 const AUDIO_PROCESSING: &str = "--no-audio-processing";
 const IGNORE_APP: &str = "--fullscreen-pause-ignore-appid";
@@ -50,11 +52,24 @@ pub struct Settings {
     /// App ID fragments the renderer ignores when pausing for fullscreen apps.
     pub ignored_fullscreen_apps: Vec<String>,
     pub disable_particles: bool,
+    /// Wallpapers ignore the pointer and clicks (`--disable-mouse`).
+    // Written only when set, so a default save still reads in a launcher
+    // built before these options, which may be running during an upgrade.
+    #[serde(skip_serializing_if = "is_false")]
+    pub disable_mouse: bool,
+    /// Scene camera parallax stays still (`--disable-parallax`). Kept while
+    /// the pointer is off, which turns parallax off regardless.
+    #[serde(skip_serializing_if = "is_false")]
+    pub disable_parallax: bool,
     pub volume: u8,
     /// Keep wallpaper sound while other apps play audio (`--noautomute`).
     pub keep_sound_with_other_audio: bool,
     pub disable_audio_processing: bool,
     pub video_decoding: VideoDecoding,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl Default for Settings {
@@ -65,6 +80,8 @@ impl Default for Settings {
             keep_playing_fullscreen: false,
             ignored_fullscreen_apps: Vec::new(),
             disable_particles: false,
+            disable_mouse: false,
+            disable_parallax: false,
             volume: 0,
             keep_sound_with_other_audio: false,
             disable_audio_processing: false,
@@ -208,6 +225,18 @@ impl Settings {
         !(self.keep_playing_fullscreen && support.fullscreen)
     }
 
+    /// Whether the renderer gets `--disable-mouse`.
+    pub fn pointer_off(&self, support: Capabilities) -> bool {
+        self.disable_mouse && support.pointer()
+    }
+
+    /// Whether the renderer gets `--disable-parallax`. It feeds parallax a
+    /// fixed corner position while the pointer is off, so parallax goes off
+    /// with it.
+    pub fn parallax_off(&self, support: Capabilities) -> bool {
+        support.parallax && (self.disable_parallax || self.pointer_off(support))
+    }
+
     /// Whether the renderer gets a volume instead of `--silent`.
     pub fn audible(&self, support: Capabilities) -> bool {
         self.volume > 0 && support.volume
@@ -228,6 +257,8 @@ impl Settings {
                 IGNORE_APP,
             ),
             (self.disable_particles && !support.particles, PARTICLES),
+            (self.disable_mouse && !support.pointer(), MOUSE),
+            (self.disable_parallax && !support.parallax, PARALLAX),
             (self.volume > 0 && !support.volume, VOLUME),
             (
                 audible && self.keep_sound_with_other_audio && !support.automute,
@@ -295,6 +326,12 @@ impl Settings {
         if self.disable_particles && support.particles {
             args.push(PARTICLES.into());
         }
+        if self.pointer_off(support) {
+            args.push(MOUSE.into());
+        }
+        if self.parallax_off(support) {
+            args.push(PARALLAX.into());
+        }
         if self.disable_audio_processing && support.audio_processing {
             args.push(AUDIO_PROCESSING.into());
         }
@@ -307,6 +344,8 @@ pub struct Capabilities {
     pub fps: bool,
     pub fullscreen: bool,
     pub particles: bool,
+    pub mouse: bool,
+    pub parallax: bool,
     pub volume: bool,
     pub audio_processing: bool,
     pub screen_span: bool,
@@ -316,6 +355,13 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
+    /// The pointer can be turned off only together with parallax, which
+    /// would otherwise drift toward a corner. Renderers between the two
+    /// options have only `--disable-mouse`.
+    pub fn pointer(self) -> bool {
+        self.mouse && self.parallax
+    }
+
     fn from_help(help: &str) -> Self {
         // Look only in option definitions. The usage synopsis and examples can
         // mention options the installed build does not advertise as supported.
@@ -335,6 +381,8 @@ impl Capabilities {
             fps: options.contains(&FPS),
             fullscreen: options.contains(&FULLSCREEN),
             particles: options.contains(&PARTICLES),
+            mouse: options.contains(&MOUSE),
+            parallax: options.contains(&PARALLAX),
             volume: options.contains(&VOLUME),
             audio_processing: options.contains(&AUDIO_PROCESSING),
             screen_span: options.contains(&"--screen-span"),
@@ -428,6 +476,8 @@ fn resolve_arguments(
             fps: true,
             fullscreen: true,
             particles: true,
+            mouse: true,
+            parallax: true,
             volume: true,
             audio_processing: true,
             screen_span: false,
@@ -617,6 +667,8 @@ mod tests {
                 fps: true,
                 fullscreen: true,
                 particles: true,
+                mouse: true,
+                parallax: true,
                 volume: true,
                 audio_processing: true,
                 screen_span: true,
@@ -777,6 +829,103 @@ mod tests {
         let args = audible.arguments(None, no_volume).unwrap();
         assert_eq!(args[0], "--silent");
         assert!(!args.contains(&NO_AUTOMUTE.into()));
+    }
+
+    #[test]
+    fn pointer_off_also_stills_parallax() {
+        let support = Capabilities::from_help(HELP_R643);
+        let pointer = |settings: &Settings, support| -> Vec<String> {
+            let args = settings.arguments(None, support).unwrap();
+            args.into_iter()
+                .filter(|arg| arg == MOUSE || arg == PARALLAX)
+                .collect()
+        };
+        let mouse = Settings {
+            disable_mouse: true,
+            ..Default::default()
+        };
+        let parallax = Settings {
+            disable_parallax: true,
+            ..Default::default()
+        };
+        let both = Settings {
+            disable_mouse: true,
+            disable_parallax: true,
+            ..Default::default()
+        };
+        assert!(pointer(&Settings::default(), support).is_empty());
+        // Without the pointer, scene parallax settles on a corner position,
+        // which shifts the whole view; it is turned off with it.
+        assert_eq!(pointer(&mouse, support), [MOUSE, PARALLAX]);
+        assert!(mouse.parallax_off(support));
+        assert_eq!(pointer(&parallax, support), [PARALLAX]);
+        assert_eq!(pointer(&both, support), [MOUSE, PARALLAX]);
+        for settings in [&mouse, &parallax, &both] {
+            assert!(settings.unavailable(support).is_empty());
+        }
+
+        // A renderer without --disable-mouse keeps the pointer, so parallax
+        // follows only its own setting.
+        let no_mouse = Capabilities {
+            mouse: false,
+            ..support
+        };
+        assert_eq!(mouse.unavailable(no_mouse), [MOUSE]);
+        assert!(pointer(&mouse, no_mouse).is_empty());
+        assert!(!mouse.parallax_off(no_mouse));
+        assert_eq!(both.unavailable(no_mouse), [MOUSE]);
+        assert_eq!(pointer(&both, no_mouse), [PARALLAX]);
+
+        // Renderers between the two options: the pointer stays on rather than
+        // leave parallax drifting.
+        let no_parallax = Capabilities {
+            parallax: false,
+            ..support
+        };
+        assert!(!no_parallax.pointer());
+        assert_eq!(parallax.unavailable(no_parallax), [PARALLAX]);
+        assert!(pointer(&parallax, no_parallax).is_empty());
+        assert_eq!(mouse.unavailable(no_parallax), [MOUSE]);
+        assert!(pointer(&mouse, no_parallax).is_empty());
+        assert_eq!(both.unavailable(no_parallax), [MOUSE, PARALLAX]);
+        assert!(pointer(&both, no_parallax).is_empty());
+    }
+
+    #[test]
+    fn pointer_options_are_written_only_when_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("playback.json");
+        let fps = Settings {
+            fps: Some(60),
+            ..Default::default()
+        };
+        fps.save(&path, Settings::default()).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        // A launcher built before these options rejects unknown keys.
+        assert!(
+            !saved.contains("disable_mouse") && !saved.contains("disable_parallax"),
+            "{saved}"
+        );
+        let both = Settings {
+            disable_mouse: true,
+            disable_parallax: true,
+            ..fps.clone()
+        };
+        both.save(&path, fps).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(r#""disable_mouse": true"#), "{saved}");
+        assert!(saved.contains(r#""disable_parallax": true"#), "{saved}");
+        assert_eq!(Settings::read(&path).unwrap(), both);
+
+        fs::write(&path, r#"{"version":2,"disable_parallax":false}"#).unwrap();
+        assert_eq!(Settings::read(&path).unwrap(), Settings::default());
+        for bytes in [
+            r#"{"version":1,"disable_mouse":true}"#,
+            r#"{"version":2,"disable_mouse":1}"#,
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert!(Settings::read(&path).is_err(), "accepted {bytes}");
+        }
     }
 
     #[test]
