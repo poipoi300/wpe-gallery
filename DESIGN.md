@@ -57,14 +57,14 @@ A single static grain image gives the black canvas a matte finish. A translucent
 
 ## Layout
 
-The library opens directly on the grid. It has one to twelve columns of 16:9 crops. A title sits below each image and scrolls on hover when it exceeds the caption width. The pearl outline follows the item being inspected. An “On” badge identifies the saved assignment for the chosen display.
+The library opens directly on the grid beneath a compact wrapping browsing header: search input, collection scope menu, Filters popover, Sort menu with direction toggle, Refresh button, a matte warning diagnostics button when folders are skipped or collections fail to load, and a muted result count. The grid has one to twelve columns of 16:9 crops. A title sits below each image and scrolls on hover when it exceeds the caption width. The pearl outline follows the item being inspected, a pearl star pill marks favourites, and an “On” badge identifies the saved assignment for the chosen display.
 
-The right-hand inspector contains the display menu and settings gear. Drag its divider to resize it from the default width of 344 logical pixels. The gear holds thumbnail size, artwork edge lighting, the Safe only filter and Reload reviews. Thumbnail size, lighting and the preferred sidebar width persist between launches.
+The right-hand inspector contains the display menu and settings gear. Drag its divider to resize it from the default width of 344 logical pixels. The gear holds thumbnail size, artwork edge lighting, the Safe only filter and Reload reviews. Thumbnail size, lighting, preferred sidebar width and sort order persist between launches; favourites and named collections persist separately in `collections.json`.
 
-The inspector fits the entire selected preview in an aspect-aware frame. It lists tags, type, Workshop ID, property count, description and verification status. Review details expand to show the reviewer, date, notes and hash. The body scrolls independently above the pinned Apply button.
+The inspector fits the entire selected preview in an aspect-aware frame. A favourite toggle sits beside the title. It lists tags, type, content rating, resolution, file size, updated and added dates, Workshop ID, property count, collection memberships (with a “New collection…” dialog), description and verification status. Review details expand to show the reviewer, date, notes and hash. The body scrolls independently above the pinned Apply button.
 
 ## Components and states
 
-Use GPUI Kit controls, labels, icons and layout primitives throughout. The artwork and grain use GPUI image elements. Keep thumbnail frames static. Animate only the selected GIF and the hovered overflowing title.
+Use GPUI Kit controls (`Input`, `Button`, `DropdownMenu`, `Popover`, `Dialog`, `Checkbox`, `Switch`, `Collapsible`, `Tag`), labels, icons and layout primitives throughout. The artwork and grain use GPUI image elements. Keep thumbnail frames static. Animate only the selected GIF and the hovered overflowing title.
 
-Safe only defaults on. When it is off, an overlaid status tag identifies unverified or blocked items. The inspector gives the reason and disables Apply. Loading, verification errors and empty results have distinct messages.
+Safe only defaults on. When it is off, an overlaid status tag identifies unverified or blocked items. The inspector gives the reason and disables Apply. Loading, refreshing, verification errors, empty libraries, search/filter mismatches, empty favourites and empty collections have distinct messages.

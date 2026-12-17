@@ -2,7 +2,7 @@
 Usage: python3 tests/gui_pointer.py /path/to/private/headless-env.json [binary]
 Builds a virtual pointer locally; installs nothing. Never starts a renderer/unit.
 """
-import json, os, pathlib, shutil, struct, subprocess, sys, tempfile, time, zlib
+import json, os, pathlib, shutil, subprocess, sys, tempfile, time
 
 from PIL import Image, ImageChops
 
@@ -22,9 +22,7 @@ assert out["current_mode"]["width"] == 5120 and out["scale"] == 1.25
 artifact = pathlib.Path(tempfile.mkdtemp(prefix="wpe-pointer-"))
 home = artifact / "home"; config = artifact / "config"
 root = home / ".local/share/Steam/steamapps/workshop/content/431960"
-def chunk(tag, data):
-    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
-png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"\x00\x22\x55\x88")) + chunk(b"IEND", b"")
+square_png = Image.new("RGB", (32, 32), (34, 85, 136))
 reviews = {}
 for id, title, verdict in [("1001", "A safe fixture", "safe"),
         ("1002", "B safe fixture with a very long title that must stay in its own tile", "safe"),
@@ -32,7 +30,7 @@ for id, title, verdict in [("1001", "A safe fixture", "safe"),
         ("1005", "E changed fixture", "safe")]:
     p = root / id; p.mkdir(parents=True)
     (p / "project.json").write_text(json.dumps({"title": title, "type": "scene", "file": "scene.json", "preview": "preview.png", "description": "Synthetic regression fixture", "tags": ["Test"]}))
-    (p / "preview.png").write_bytes(png)
+    square_png.save(p / "preview.png")
     if verdict:
         digest = subprocess.check_output([str(binary), "--content-hash", str(p)], text=True).strip()
         reviews[id] = dict(verdict=verdict, reviewed="2026-11-16", reviewer="Automated synthetic fixture", notes="Not a real wallpaper review", content_hash=digest)
@@ -76,9 +74,9 @@ try:
     # The square fixture must cover the entire landscape tile, including its right edge.
     with Image.open(artifact / "default-safe-only.png") as screen:
         for x in (50, 300, 360, 605):
-            assert screen.getpixel((int(x * out["scale"]), int(80 * out["scale"])))[:3] == (34, 85, 136)
+            assert screen.getpixel((int(x * out["scale"]), int(110 * out["scale"])))[:3] == (34, 85, 136)
     # Image click and held press across redraws.
-    click(400, 120, .4)
+    click(400, 150, .4)
     capture("selected-by-pointer.png")
     click(3900, APPLY_Y)
     assignment = config / "linux-wallpaperengine/assignments.json"
@@ -87,10 +85,10 @@ try:
     capture("assigned.png")
     # The selection stays on item B while Apply adds its target-display badge.
     with Image.open(artifact / "selected-by-pointer.png") as before, Image.open(artifact / "assigned.png") as after:
-        badge = tuple(int(v * out["scale"]) for v in (340, 155, 455, 186))
+        badge = tuple(int(v * out["scale"]) for v in (340, 185, 455, 216))
         assert ImageChops.difference(before.crop(badge), after.crop(badge)).getbbox(), "Missing assignment badge"
     # Title click selects the first safe item.
-    click(100, 208)
+    click(100, 238)
     click(3900, APPLY_Y)
     assert json.loads(assignment.read_text())["outputs"]["HEADLESS-1"]["wallpaper_id"] == "1001"
     # Turn off safe-only and select blocked/unreviewed/changed fixtures. Enter
@@ -101,7 +99,7 @@ try:
     capture("all-verdicts.png")
     count = len((artifact / "systemctl.log").read_text().splitlines())
     for x in [700, 1000, 1300]:
-        click(x, 100)
+        click(x, 130)
         for y in [APPLY_Y - 15, APPLY_Y, APPLY_Y + 15]:
             click(3900, y)
         assert len((artifact / "systemctl.log").read_text().splitlines()) == count

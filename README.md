@@ -11,22 +11,25 @@ Wallpaper Engine (app 431960), its assets, and downloaded Workshop items.
 ## What works
 
 - Discover Steam libraries from libraryfolders.vdf, including additional drives.
-- Virtualized gallery, local titles, types, tags, descriptions and property counts.
+- Virtualized gallery with local titles, types, content ratings, resolutions, sizes, dates, tags, descriptions and property counts.
+- Local search across titles, descriptions, Workshop IDs and tags; disjunctive filters for type, content rating, resolution and tags; deterministic sorting by title, date added, date updated and file size.
+- Persistent favourites and named collections with atomic locked writes, live library refresh without reopening, and skipped-project diagnostics.
 - JPEG/PNG/WebP thumbnails; selected GIF animation.
 - Wayland outputs with display identities (make, model, serial) and native resolutions, with niri JSON fallback.
 - Persistent independent output assignments; one renderer process for all outputs.
 - Atomic configuration writes; seamless renderer swap through a systemd reload.
 
-The library opens directly on the grid. Drag the divider to resize the inspector.
+The library opens directly on the grid with a browsing bar for search, scope (All wallpapers, Favourites and named collections), Filters, Sort, Refresh and diagnostics when skipped folders or collections errors occur. Drag the divider to resize the inspector.
 Its display menu sets the Apply target. The pearl outline marks the wallpaper
-being inspected, and the **On** badge marks the target display’s saved assignment.
+being inspected, the pearl star marks favourites, and the **On** badge marks the target display’s saved assignment.
 The gear controls thumbnail size, artwork edge lighting, Safe only and review
-reloads. Gallery appearance and sidebar width are saved in
+reloads. Gallery appearance, sidebar width and sort order are saved in
 `$XDG_CONFIG_HOME/wpe-gallery/preferences.json` (normally
-`~/.config/wpe-gallery/preferences.json` on Linux).
+`~/.config/wpe-gallery/preferences.json` on Linux). Favourites and named collections are saved in
+`$XDG_CONFIG_HOME/wpe-gallery/collections.json` (retaining IDs of temporarily uninstalled items and never overwriting an unreadable file).
 
 The gallery is deliberately local-only in v0.2: no Workshop
-subscription management, search, filters, playlists, or property editor yet.
+subscription management, playlists, or property editor yet.
 See the [issue tracker](https://github.com/poipoi300/wpe-gallery/issues).
 
 ## Build and run
@@ -47,7 +50,7 @@ linux-wallpaperengine separately; a package providing that name is sufficient.
 
 Left/Right select the previous/next wallpaper, Up/Down the one in the row
 above/below; the selected tile is kept in view.
-Tab cycles the target output, Enter applies, Ctrl+Q quits. The display menu, wallpaper tiles and Apply button provide the same actions by pointer.
+Tab cycles the target output, Enter applies, Ctrl+F focuses search (Enter returns to the grid; Escape clears search, then returns to the grid), Ctrl+D toggles favourite on the selected wallpaper, Ctrl+R refreshes the library, and Ctrl+Q quits. The browsing bar, display menu, wallpaper tiles, inspector controls and Apply button provide the same actions by pointer.
 
 Diagnostics:
 
