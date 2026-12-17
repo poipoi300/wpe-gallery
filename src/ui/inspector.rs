@@ -668,15 +668,52 @@ impl Gallery {
                     .map(media::format_date)
                     .unwrap_or_else(|| "Unknown".into()),
             ))
-            .child(detail_row("Workshop ID", item.id.clone()))
-            .when_some(workshop::item_url(&item.id), |fields, url| {
-                fields.child(h_flex().child(workshop::link(
-                    "open-workshop-item",
-                    "Open Workshop page",
-                    "Open this wallpaper’s Steam page in your browser (Alt+Shift+W)",
-                    url,
-                )))
+            .when_some(item.steam, |fields, steam| {
+                fields
+                    .child(
+                        detail_row(
+                            "Steam",
+                            if steam.update_waiting {
+                                "Update waiting"
+                            } else {
+                                "Downloaded"
+                            }
+                            .into(),
+                        )
+                        .debug_selector(|| "steam-download-state".into()),
+                    )
+                    .when(steam.update_waiting, |fields| {
+                        fields.child(
+                            div().debug_selector(|| "steam-update-hint".into()).child(
+                                muted("Refresh (Ctrl\u{2060}+\u{2060}R) once Steam downloads it.")
+                                    .text_xs(),
+                            ),
+                        )
+                    })
             })
+            .child(detail_row("Workshop ID", item.id.clone()))
+            .when_some(
+                workshop::item_url(&item.id).zip(workshop::steam_url(&item.id)),
+                |fields, (url, steam_url)| {
+                    fields.child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(workshop::link(
+                                "open-workshop-item",
+                                "Open Workshop page",
+                                "Open this wallpaper’s Steam page in your browser (Alt+Shift+W)",
+                                url,
+                            ))
+                            .child(workshop::link(
+                                "open-in-steam",
+                                "Open in Steam",
+                                "Open this wallpaper’s page in the Steam app to subscribe, unsubscribe or rate it",
+                                steam_url,
+                            )),
+                    )
+                },
+            )
             .child(detail_row(
                 "Properties",
                 item.properties

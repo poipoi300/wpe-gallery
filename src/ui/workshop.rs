@@ -14,6 +14,12 @@ pub(super) fn item_url(id: &str) -> Option<String> {
     ))
 }
 
+/// Opens the item's Workshop page in the Steam app, where a signed-in
+/// owner can subscribe, unsubscribe and rate it.
+pub(super) fn steam_url(id: &str) -> Option<String> {
+    item_url(id).map(|url| format!("steam://openurl/{url}"))
+}
+
 pub(super) fn link(
     id: &'static str,
     label: &'static str,
@@ -58,6 +64,15 @@ mod tests {
             "18446744073709551616",
         ] {
             assert_eq!(item_url(id), None, "{id:?}");
+            assert_eq!(steam_url(id), None, "{id:?}");
         }
+    }
+
+    #[test]
+    fn steam_links_open_the_same_page_in_the_steam_app() {
+        assert_eq!(
+            steam_url("00042").as_deref(),
+            Some("steam://openurl/https://steamcommunity.com/sharedfiles/filedetails/?id=42")
+        );
     }
 }

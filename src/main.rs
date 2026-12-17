@@ -1509,6 +1509,7 @@ mod tests {
             size: 1024,
             updated: Some(1_797_000_000),
             added: Some(1_796_000_000),
+            steam: None,
             meta,
         }
     }
@@ -2388,8 +2389,11 @@ mod tests {
 
         let browse_url = "https://steamcommunity.com/app/431960/workshop/";
         let item_url = "https://steamcommunity.com/sharedfiles/filedetails/?id=1001";
+        let steam_url =
+            "steam://openurl/https://steamcommunity.com/sharedfiles/filedetails/?id=1001";
+        assert!(view.debug_bounds("open-in-steam").is_some());
         let previous_status = gallery.read_with(&view, |gallery, _| gallery.status.clone());
-        for url in [item_url, browse_url] {
+        for url in [steam_url, item_url, browse_url] {
             let previous_url = view.opened_url();
             let reachable = (0..32).any(|_| {
                 view.simulate_keystrokes("shift-tab");
@@ -2440,6 +2444,33 @@ mod tests {
         });
         view.simulate_keystrokes("alt-shift-w");
         assert_eq!(view.opened_url().as_deref(), Some(sentinel));
+    }
+
+    /// Issue #2: the inspector shows Steam's download state only when the
+    /// item's library has a record for it.
+    #[gpui::test]
+    fn inspector_shows_steam_download_state_only_when_known(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut waiting = wallpaper("1001");
+        waiting.steam = Some(library::SteamState {
+            update_waiting: true,
+        });
+        let unknown = wallpaper("1002");
+        let (window, gallery) = open_gallery(
+            cx,
+            vec![waiting, unknown],
+            Vec::new(),
+            Some(0),
+            test_env(tmp.path()),
+        );
+        mark_all_safe(cx, window, &gallery, 2);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        assert!(view.debug_bounds("steam-download-state").is_some());
+        assert!(view.debug_bounds("steam-update-hint").is_some());
+        view.update(|_, cx| gallery.update(cx, |gallery, cx| gallery.select(1, cx)));
+        cx.run_until_parked();
+        assert!(view.debug_bounds("steam-download-state").is_none());
+        assert!(view.debug_bounds("steam-update-hint").is_none());
     }
 
     #[cfg(target_os = "linux")]

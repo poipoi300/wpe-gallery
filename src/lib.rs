@@ -14,3 +14,4 @@ pub mod projects;
 pub mod properties;
 pub mod renderer;
 pub mod safety;
+pub mod workshop_state;

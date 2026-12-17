@@ -45,8 +45,18 @@ pub struct Wallpaper {
     pub updated: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub added: Option<i64>,
+    /// Steam's download record for this item, when its library has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steam: Option<SteamState>,
     #[serde(skip)]
     pub meta: SearchMeta,
+}
+
+/// What Steam's local download record says about an installed item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct SteamState {
+    /// Steam knows of a newer version than the one installed.
+    pub update_waiting: bool,
 }
 pub fn libraries() -> Vec<PathBuf> {
     let home = directories::BaseDirs::new()
@@ -123,6 +133,9 @@ pub fn scan_roots_with_cancel(
     cancel: &AtomicBool,
 ) -> (Vec<Wallpaper>, Vec<Skipped>) {
     let mut paths = Vec::new();
+    // The library each path came from, to pair it with that library's record.
+    let mut path_roots = Vec::new();
+    let mut records = Vec::new();
     let mut warnings = Vec::new();
     for root in roots {
         if cancel.load(Ordering::Relaxed) {
@@ -151,7 +164,9 @@ pub fn scan_roots_with_cancel(
             }
         }
         root_paths.sort();
+        path_roots.extend(std::iter::repeat_n(records.len(), root_paths.len()));
         paths.extend(root_paths);
+        records.push(crate::workshop_state::read(root));
     }
 
     let mut results: Vec<Option<Result<Wallpaper>>> = (0..paths.len()).map(|_| None).collect();
@@ -173,10 +188,20 @@ pub fn scan_roots_with_cancel(
     }
 
     let mut items: BTreeMap<String, Wallpaper> = BTreeMap::new();
-    for (path, result) in paths.into_iter().zip(results) {
+    for ((path, result), root) in paths.into_iter().zip(results).zip(path_roots) {
         let Some(result) = result else { continue };
         match result {
-            Ok(item) => {
+            Ok(mut item) => {
+                let record = records[root]
+                    .as_ref()
+                    .zip(item.id.parse::<u64>().ok())
+                    .and_then(|(record, id)| record.get(&id));
+                if let Some(record) = record {
+                    item.updated = record.installed_updated.or(item.updated);
+                    item.steam = Some(SteamState {
+                        update_waiting: record.update_waiting,
+                    });
+                }
                 if let Some(existing) = items.get(&item.id) {
                     warnings.push(Skipped {
                         path,
@@ -367,6 +392,7 @@ fn read(path: &Path) -> Result<Wallpaper> {
         size: stats.size,
         updated: stats.updated,
         added: stats.added,
+        steam: None,
         meta,
     })
 }
@@ -1068,5 +1094,98 @@ mod tests {
         );
         #[cfg(unix)]
         assert!(skipped.iter().any(|s| s.path == w1.join("1003")));
+    }
+
+    /// Issue #2: dates and download state come from Steam's record in the
+    /// same library folder as the item, never another folder's.
+    #[test]
+    fn scan_uses_steam_records_from_the_items_own_library() {
+        let d = tempfile::tempdir().unwrap();
+        let roots = [
+            d.path().join("lib0"),
+            d.path().join("lib1"),
+            d.path().join("lib2"),
+            d.path().join("lib3"),
+        ];
+        let item = |root: &Path, id: &str| {
+            let dir = root.join("steamapps/workshop/content/431960").join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("project.json"),
+                r#"{"title":"W","type":"web","file":"index.html"}"#,
+            )
+            .unwrap();
+        };
+        let record = |root: &Path, items: &[(&str, &str, &str)]| {
+            let body: String = items
+                .iter()
+                .map(|(id, installed, _)| {
+                    format!(r#""{id}" {{ "timeupdated" "{installed}" "manifest" "1" }}"#)
+                })
+                .collect();
+            let details: String = items
+                .iter()
+                .map(|(id, _, latest)| {
+                    format!(
+                        r#""{id}" {{ "subscribedby" "76561190000000001" "latest_timeupdated" "{latest}" }}"#
+                    )
+                })
+                .collect();
+            let folder = root.join("steamapps/workshop");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join("appworkshop_431960.acf"),
+                format!(
+                    r#""AppWorkshop" {{ "appid" "431960" "WorkshopItemsInstalled" {{ {body} }} "WorkshopItemDetails" {{ {details} }} }}"#
+                ),
+            )
+            .unwrap();
+        };
+        // The first library has a record but no content folder, so its
+        // record must not shift onto the next library's items.
+        record(
+            &roots[0],
+            &[
+                ("1001", "1400000000", "1400000500"),
+                ("1002", "1400000000", "1400000000"),
+            ],
+        );
+        item(&roots[1], "1001");
+        item(&roots[2], "1002");
+        item(&roots[3], "1003");
+        record(&roots[1], &[("1001", "1600000000", "1600000000")]);
+        // The next library's record lists 1001 too, and an update for 1002.
+        record(
+            &roots[2],
+            &[
+                ("1001", "1500000000", "1500000000"),
+                ("1002", "1600000100", "1600000200"),
+            ],
+        );
+        // The last library has no record.
+        let (items, _) = scan_roots_with_cancel(&roots, &AtomicBool::new(false));
+        let by_id = |id: &str| items.iter().find(|item| item.id == id).unwrap();
+        assert_eq!(by_id("1001").updated, Some(1_600_000_000));
+        assert_eq!(
+            by_id("1001").steam,
+            Some(SteamState {
+                update_waiting: false
+            })
+        );
+        assert_eq!(by_id("1002").updated, Some(1_600_000_100));
+        assert_eq!(
+            by_id("1002").steam,
+            Some(SteamState {
+                update_waiting: true
+            })
+        );
+        assert_eq!(by_id("1003").steam, None);
+        assert!(by_id("1003").updated.is_some(), "falls back to file times");
+        let json = serde_json::to_string(&items).unwrap();
+        assert!(!json.contains("76561190000000001"));
+        assert!(
+            json.contains(r#""steam":{"update_waiting":true}"#),
+            "{json}"
+        );
     }
 }

@@ -451,6 +451,7 @@ mod tests {
             size,
             updated,
             added,
+            steam: None,
             meta,
         }
     }
