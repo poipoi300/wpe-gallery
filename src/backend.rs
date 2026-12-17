@@ -29,15 +29,29 @@ pub struct Output {
     pub serial: String,
     pub width: i32,
     pub height: i32,
-    /// The wl_output global scoped to this compositor socket, used only during Apply.
+    /// The output instance scoped to this display server's socket, used only during Apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<OutputLifetime>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputLifetime {
+    /// Device and inode of the Wayland or X11 server socket.
     pub(crate) socket: (u64, u64),
+    /// The wl_output global, or the RandR output XID on X11.
     pub(crate) global: u32,
+    /// X11 only: the root-window area the renderer reads once at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) x11: Option<X11Area>,
+}
+
+/// An X11 output's root-window rectangle and the root size. The renderer paints
+/// this area of a root-sized pixmap and never re-reads RandR, so any change ends
+/// the endpoint, as does a new output XID (a reconnect, like a new wl_output).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct X11Area {
+    pub(crate) rect: [i32; 4],
+    pub(crate) root: [u32; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -538,7 +552,7 @@ impl Platform {
     ) -> Result<Vec<Output>> {
         let assignment = verified_assignment(wallpaper, values)?;
         self.configure(None, |config| {
-            let connected = discover().context("Cannot list connected Wayland displays.")?;
+            let connected = discover().context("Cannot list the connected displays.")?;
             confirm_endpoints(std::slice::from_ref(output), &connected)?;
             if let Some((mode, targets)) = group {
                 confirm_endpoints(&targets, &connected)?;
@@ -562,7 +576,7 @@ impl Platform {
         automatic.check()?;
         let assignment = verified_assignment(wallpaper, values)?;
         self.configure(Some(automatic), |config| {
-            let connected = discover().context("Cannot list connected Wayland displays.")?;
+            let connected = discover().context("Cannot list the connected displays.")?;
             prepare_rotation(config, targets, &connected, assignment)
         })
     }
@@ -666,7 +680,7 @@ impl Platform {
 }
 
 fn layout_targets(config: &Config, snapshot: &[Output]) -> Result<Vec<Output>> {
-    let connected = discover().context("Cannot list connected Wayland displays.")?;
+    let connected = discover().context("Cannot list the connected displays.")?;
     if let Some(group) = &config.group {
         group.resolve(snapshot)?;
     }
@@ -697,8 +711,17 @@ pub(crate) fn confirm_endpoints(expected: &[Output], connected: &[Output]) -> Re
 pub fn outputs() -> Vec<Output> {
     discover().unwrap_or_default()
 }
-/// The enabled outputs, or None when neither Wayland nor niri could be queried.
+/// The enabled outputs, or None when the display server could not be queried.
+/// X11 sessions list RandR outputs; others ask Wayland, then niri.
 pub fn discover() -> Option<Vec<Output>> {
+    #[cfg(target_os = "linux")]
+    if x11::session() {
+        let mut outputs = x11::discover()
+            .inspect_err(|error| log::debug!("cannot list X11 outputs: {error:#}"))
+            .ok()?;
+        outputs.sort_by(|a, b| a.name.cmp(&b.name));
+        return Some(outputs);
+    }
     #[cfg(target_os = "linux")]
     let wayland = wayland::discover().ok();
     #[cfg(not(target_os = "linux"))]
@@ -740,6 +763,22 @@ pub fn discover() -> Option<Vec<Output>> {
     outputs.retain(|o| o.width > 0);
     outputs.sort_by(|a, b| a.name.cmp(&b.name));
     Some(outputs)
+}
+#[cfg(target_os = "linux")]
+mod x11;
+#[cfg(target_os = "linux")]
+pub(crate) use x11::{restore_root_background, root_background};
+
+/// Whether this process lists X11 outputs (`XDG_SESSION_TYPE=x11`).
+pub fn session_is_x11() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        x11::session()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 #[cfg(target_os = "linux")]
 mod wayland {
@@ -840,7 +879,11 @@ mod wayland {
             .into_iter()
             .filter(|(_, o)| !o.name.is_empty() && o.width > 0)
             .map(|(global, mut output)| {
-                output.lifetime = socket.map(|socket| OutputLifetime { socket, global });
+                output.lifetime = socket.map(|socket| OutputLifetime {
+                    socket,
+                    global,
+                    x11: None,
+                });
                 output
             })
             .collect())
@@ -866,6 +909,7 @@ mod tests {
         first.lifetime = Some(OutputLifetime {
             global: 4,
             socket: (1, 2),
+            x11: None,
         });
         let mut reconnected = first.clone();
         reconnected.lifetime.as_mut().unwrap().global = 7;
@@ -1073,6 +1117,7 @@ mod tests {
             output.lifetime = Some(OutputLifetime {
                 socket: (1, 2),
                 global,
+                x11: None,
             });
             assign_identities(std::slice::from_mut(&mut output));
             output
@@ -1137,6 +1182,7 @@ mod tests {
             lifetime: Some(OutputLifetime {
                 socket: (1, 2),
                 global: u32::from(name.as_bytes()[3]),
+                x11: None,
             }),
             ..Default::default()
         });

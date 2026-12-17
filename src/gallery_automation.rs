@@ -75,15 +75,12 @@ impl Gallery {
     }
 
     pub(crate) fn start_automation(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        ensure!(
-            cfg!(target_os = "linux"),
-            "Automation requires Linux Wayland."
-        );
+        ensure!(cfg!(target_os = "linux"), "Automation requires Linux.");
         ensure!(!self.busy, "Wait for the current Apply to finish.");
         ensure!(!self.automation_running(), "Automation is already running.");
         ensure!(
             !self.outputs.is_empty(),
-            "Connect a Wayland display to start automation."
+            "Connect a display to start automation."
         );
         let mut settings = Settings::read(&self.automation_path())?;
         let socket = niri_socket().filter(|_| !settings.applications.is_empty());

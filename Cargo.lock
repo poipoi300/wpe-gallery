@@ -7372,6 +7372,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "wayland-client",
+ "x11rb",
 ]
 
 [[package]]

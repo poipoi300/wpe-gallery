@@ -104,7 +104,7 @@ impl ApplyPermit {
             Self::create(dir)
         }
         #[cfg(not(unix))]
-        anyhow::bail!("Automatic Apply requires Linux Wayland.")
+        anyhow::bail!("Automatic Apply requires Linux.")
     }
 
     #[cfg(unix)]
@@ -899,7 +899,7 @@ fn select_layout(
     let members = group.resolve(outputs)?;
     ensure!(
         members.iter().all(|output| output.lifetime.is_some()),
-        "Cannot confirm the Wayland displays in this group."
+        "Cannot confirm the displays in this group."
     );
     if group.mode == GroupMode::Span {
         ensure!(
@@ -1069,8 +1069,34 @@ impl LaunchPlan {
         library::write_config(&previous_path(), &self.last_safe())
     }
 }
+/// Apply targets carry the display server they were listed on. A service started
+/// without the gallery's session variables would otherwise report every display
+/// as changed.
+fn same_session(targets: &[Output], x11: bool) -> Result<()> {
+    let Some(listed_on_x11) = targets
+        .iter()
+        .find_map(|target| Some(target.lifetime.as_ref()?.x11.is_some()))
+    else {
+        return Ok(());
+    };
+    ensure!(
+        listed_on_x11 == x11,
+        "The wallpaper service is not running in the gallery's {} session. Import {} into the systemd user manager and restart linux-wallpaperengine.service.",
+        if listed_on_x11 { "X11" } else { "Wayland" },
+        if listed_on_x11 {
+            "DISPLAY, XAUTHORITY and XDG_SESSION_TYPE (set to x11)"
+        } else {
+            "WAYLAND_DISPLAY and XDG_SESSION_TYPE (set to wayland)"
+        }
+    );
+    Ok(())
+}
+
 pub(crate) fn plan(expected: Option<&ExpectedApply>, launching: bool) -> Result<LaunchPlan> {
     if let Some(expected) = expected {
+        // First: a service outside the session cannot list displays, and every
+        // later check would report that instead of the cause.
+        same_session(&expected.targets, crate::backend::session_is_x11())?;
         expected.validate_config()?;
     }
     let previous = load_previous();
@@ -1318,6 +1344,7 @@ mod tests {
                 lifetime: Some(crate::backend::OutputLifetime {
                     socket: (1, 2),
                     global: i as u32,
+                    x11: None,
                 }),
                 ..output(name, None)
             })
@@ -1362,6 +1389,48 @@ mod tests {
         let args = layout_arguments(&clone, &outputs).unwrap();
         assert_eq!(args.iter().filter(|arg| *arg == "--screen-root").count(), 3);
         assert_eq!(args.iter().filter(|arg| *arg == "/fixture/123").count(), 2);
+    }
+
+    #[test]
+    fn apply_names_a_session_mismatch_between_gallery_and_service() {
+        let listed = |x11: bool| Output {
+            lifetime: Some(crate::backend::OutputLifetime {
+                socket: (1, 2),
+                global: 1,
+                x11: x11.then_some(crate::backend::X11Area {
+                    rect: [0, 0, 10, 10],
+                    root: [10, 10],
+                }),
+            }),
+            ..output("DP-1", None)
+        };
+        assert!(same_session(&[listed(true)], true).is_ok());
+        assert!(same_session(&[listed(false)], false).is_ok());
+        assert!(same_session(&[output("DP-1", None)], true).is_ok());
+        let error = same_session(&[listed(true)], false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("X11 session") && error.contains("XDG_SESSION_TYPE (set to x11)"),
+            "{error}"
+        );
+        let error = same_session(&[listed(false)], true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Wayland session"), "{error}");
+        // A service without the session variables cannot list any display:
+        // the mismatch must still be what Apply reports.
+        if !crate::backend::session_is_x11() {
+            let expected = ExpectedApply {
+                assignments: by_connector("DP-1", "42"),
+                targets: vec![listed(true)],
+                owner: current_process_id(),
+                config_path: "/nonexistent/assignments.json".into(),
+                original_revision: None,
+            };
+            let error = plan(Some(&expected), true).err().unwrap().to_string();
+            assert!(error.contains("X11 session"), "{error}");
+        }
     }
 
     #[test]

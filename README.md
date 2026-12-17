@@ -15,7 +15,7 @@ Wallpaper Engine (app 431960), its assets, and downloaded Workshop items.
 - Local search across titles, descriptions, Workshop IDs and tags; disjunctive filters for type, content rating, resolution and tags; deterministic sorting by title, date added, date updated and file size.
 - Persistent favourites and named collections with atomic locked writes, live library refresh without reopening, and skipped-project diagnostics.
 - JPEG/PNG/WebP thumbnails; selected GIF animation.
-- Wayland outputs with display identities (make, model, serial) and native resolutions, with niri JSON fallback.
+- Wayland outputs with display identities (make, model, serial) and native resolutions, with niri JSON fallback; X11 RandR outputs with EDID identities.
 - Persistent independent output assignments; one renderer process for all outputs.
 - Atomic configuration writes; seamless renderer swap through a systemd reload.
 - Saved playlists, synchronized rotation, daily profile schedules and niri application rules.
@@ -137,7 +137,7 @@ WPE_GALLERY_LOG=info wpe-gallery      # GPUI/renderer log (default: warn) on std
 Linux is the tested platform. Platform-independent library and UI code use GPUI's
 macOS/Windows backends, but those builds are not yet validated. Apply is a trait
 with a Linux implementation; other platforms report that Apply is unsupported.
-Non-Wayland output enumeration is not implemented yet.
+Output enumeration and Apply support Wayland and X11 sessions; macOS and Windows are not implemented yet.
 
 ## Linux renderer integration
 
@@ -229,7 +229,37 @@ and wallpaper properties in `display-profiles.json` alongside `assignments.json`
 Use **Restore profile** in the display menu to apply a saved profile. Outputs
 outside the profile keep their assignments. A missing group member leaves the
 current layout in place. When no saved assignment has a connected display, the
-launcher waits for one to return. These display modes and Apply use Linux Wayland.
+launcher waits for one to return. These display modes and Apply work on Linux Wayland and X11.
+
+### X11 sessions
+
+When `XDG_SESSION_TYPE` is `x11`, the gallery and launcher list RandR outputs
+instead of Wayland ones, the same way the renderer chooses its X11 driver. An
+output counts when it is connected and drives a CRTC; its connector is the
+RandR output name (`xrandr` shows the same names). The systemd user manager
+needs the session's `DISPLAY`, `XAUTHORITY` and `XDG_SESSION_TYPE`, for example
+`systemctl --user import-environment DISPLAY XAUTHORITY XDG_SESSION_TYPE` in
+your session startup. Adjust the sample unit's `PartOf`/`After`/`WantedBy` to your
+session. If the service and the gallery run in different sessions, Apply says
+which variables to import.
+
+Display identities come from each output's EDID: the make is its PNP vendor ID
+(such as `DEL`), so X11 identities differ from niri's and assignments keyed by a
+display do not carry between Wayland and X11 sessions. Outputs without an EDID
+or serial use their connector name.
+
+On X11 the renderer paints the root window's background. It reads the output
+layout once at start, so the launcher restarts it when an output connects,
+disconnects, moves or changes mode, and the root shows black while the new
+renderer loads. Desktop environments that draw their own desktop window over
+the root (GNOME, Plasma, Xfce with xfdesktop) hide the wallpaper; use a window
+manager that leaves the root visible. While a replacement starts, compositors
+that read `_XROOTPMAP_ID` may alternate between the two renderers. If the
+replacement fails, the launcher points the root back at the previous renderer.
+Apply needs a local `DISPLAY`; groups and Apply validation are refused over TCP.
+Fullscreen pause does not work on X11 with renderer r643: its X11 fullscreen
+detector [passes the GLFW window handle as an X window](https://github.com/Almamu/linux-wallpaperengine/blob/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe/src/WallpaperEngine/Render/Drivers/Detectors/X11FullScreenDetector.cpp#L66),
+so it never sees a fullscreen app.
 
 The launcher checks assignment overrides against each project's declarations
 before starting the shared renderer. See [Wallpaper properties](#wallpaper-properties).
@@ -350,7 +380,7 @@ fullscreen window) an ordinary launch can replace the renderer without a
 screenshot. An interactive Apply or a grouped launch requires the readiness
 screenshot before replacing the old renderer. Apply stages the requested
 configuration in its private runtime request. The launcher checks the same
-Wayland output instances before launch and promotion, then saves the new
+output instances before launch and promotion, then saves the new
 assignments before replacing the current renderer. `last-safe-assignments.json`
 is updated only once the new renderer is promoted, so a crashing replacement never
 poisons the fallback. The supervisor publishes reload state in
@@ -525,6 +555,25 @@ and packed SceneScript without running wallpapers. Its documentation specifies
 the `wpe-gallery-content-v1` SHA-256 contract for whitelist integration. Private scan
 results and review decisions are kept outside this repository.
 
+
+X11 display regression (requires an agent-owned headless sway with Xwayland,
+Pillow, ffmpeg and the installed renderer; installs nothing):
+
+```sh
+cargo build --bins --example display_apply
+python3 tests/x11_displays.py target
+```
+
+Run it inside the test compositor's private environment with
+`XDG_SESSION_TYPE=x11`, its Xwayland `DISPLAY`, no `WAYLAND_DISPLAY`,
+`SWAY_WAYLAND_DISPLAY` naming the compositor socket, a private session D-Bus and
+a private `HOME` (with `XDG_CONFIG_HOME` inside it) that links only
+`.local/share/Steam/steamapps/common/wallpaper_engine`. Fixtures and logs stay in
+that `HOME`. It refuses
+non-HEADLESS outputs, uses synthetic video wallpapers, software GL and a mock
+systemctl, and covers a synthetic EDID identity, clone, span, hotplug restarts,
+reconnects during Apply, profiles and a failed replacement on a rootful Xwayland. The caller owns
+compositor teardown.
 
 Pointer regression (requires an agent-owned headless sway, Pillow, clang and Wayland
 development tools; installs nothing):
