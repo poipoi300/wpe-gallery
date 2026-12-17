@@ -1574,6 +1574,8 @@ mod tests {
                     fps: true,
                     fullscreen: true,
                     particles: true,
+                    mouse: true,
+                    parallax: true,
                     volume: true,
                     audio_processing: true,
                     screen_span: true,
@@ -2644,6 +2646,80 @@ mod tests {
                 "keep playing {keep_playing}: {bounds:?}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn parallax_follows_pointer_interaction_in_playback_settings(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, px, size};
+        use gpui_component::WindowExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("playback.json");
+        fn saved(
+            cx: &mut TestAppContext,
+            dir: &std::path::Path,
+            clicks: &[&'static str],
+        ) -> String {
+            let (window, _) = open_gallery(
+                cx,
+                vec![wallpaper("1001")],
+                Vec::new(),
+                Some(0),
+                test_env(dir),
+            );
+            let mut view = VisualTestContext::from_window(window.into(), cx);
+            view.simulate_resize(size(px(1280.), px(800.)));
+            cx.run_until_parked();
+            view.simulate_keystrokes("ctrl-shift-p");
+            cx.run_until_parked();
+            for selector in clicks {
+                view.update(|window, _| window.refresh());
+                cx.run_until_parked();
+                let button = view.debug_bounds(selector).unwrap();
+                view.simulate_click(button.center(), Modifiers::default());
+                cx.run_until_parked();
+            }
+            view.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let save = view.debug_bounds("playback-save").unwrap();
+            view.simulate_click(save.center(), Modifiers::default());
+            cx.run_until_parked();
+            view.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+            std::fs::read_to_string(dir.join("playback.json")).unwrap()
+        }
+
+        // Parallax is fixed off while the pointer is off, whether it was turned
+        // off in this dialog or saved off.
+        let toggled = saved(
+            cx,
+            tmp.path(),
+            &[
+                "pointer-interaction-1",
+                "scene-parallax-1",
+                "pointer-interaction-0",
+            ],
+        );
+        assert!(
+            !toggled.contains("disable_mouse") && !toggled.contains("disable_parallax"),
+            "{toggled}"
+        );
+        std::fs::write(&path, r#"{"version":2,"disable_mouse":true}"#).unwrap();
+        let pointer_on = saved(
+            cx,
+            tmp.path(),
+            &["scene-parallax-1", "pointer-interaction-0"],
+        );
+        assert!(
+            !pointer_on.contains("disable_mouse") && !pointer_on.contains("disable_parallax"),
+            "{pointer_on}"
+        );
+        let parallax_off = saved(cx, tmp.path(), &["scene-parallax-1"]);
+        assert!(
+            parallax_off.contains(r#""disable_parallax": true"#)
+                && !parallax_off.contains("disable_mouse"),
+            "{parallax_off}"
+        );
     }
 
     #[gpui::test]

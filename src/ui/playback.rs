@@ -39,11 +39,25 @@ fn choice<T: Copy + PartialEq + 'static>(
     enabled: bool,
 ) -> Div {
     let selected = *field(&mut draft.borrow_mut());
+    choice_showing(id, options, draft, field, enabled, selected)
+}
+
+/// A choice that shows `selected`, such as a value another setting forces,
+/// instead of the draft's own value.
+fn choice_showing<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    options: &[(&'static str, T)],
+    draft: &Rc<RefCell<Settings>>,
+    field: fn(&mut Settings) -> &mut T,
+    enabled: bool,
+    selected: T,
+) -> Div {
     h_flex()
         .gap_1()
         .children(options.iter().enumerate().map(|(index, &(label, value))| {
             let draft = draft.clone();
             Button::new((id, index))
+                .debug_selector(move || format!("{id}-{index}"))
                 .small()
                 .label(label)
                 .selected(value == selected)
@@ -278,6 +292,41 @@ impl Gallery {
                         capabilities.particles,
                     ),
                 );
+                let pointer_field = row(
+                    "Pointer interaction",
+                    hint(
+                        capabilities.pointer(),
+                        "Off stops wallpapers reacting to the pointer and clicks. Effects that follow it settle in a corner.",
+                    ),
+                    choice(
+                        "pointer-interaction",
+                        &[("On", false), ("Off", true)],
+                        &draft,
+                        |s| &mut s.disable_mouse,
+                        capabilities.pointer(),
+                    ),
+                );
+                // The renderer would feed parallax a fixed corner position, so
+                // the row shows the forced Off and keeps the saved choice.
+                let pointer_off = draft.borrow().pointer_off(capabilities);
+                let parallax_field = row(
+                    "Parallax",
+                    if !capabilities.parallax {
+                        "Unavailable with this renderer."
+                    } else if pointer_off {
+                        "Off while Pointer interaction is off."
+                    } else {
+                        "Off stops scenes shifting with the pointer."
+                    },
+                    choice_showing(
+                        "scene-parallax",
+                        &[("On", false), ("Off", true)],
+                        &draft,
+                        |s| &mut s.disable_parallax,
+                        capabilities.parallax && !pointer_off,
+                        pointer_off || draft.borrow().disable_parallax,
+                    ),
+                );
                 let volume_field = row(
                     "Scene and video volume (%)",
                     hint(
@@ -376,7 +425,8 @@ impl Gallery {
                             *reset_error.borrow_mut() = None;
                             window.refresh();
                         });
-                    vec![defaults.into_any_element(), cancel(window, cx), ok(window, cx)]
+                    let save = div().debug_selector(|| "playback-save".into()).child(ok(window, cx));
+                    vec![defaults.into_any_element(), cancel(window, cx), save.into_any_element()]
                 })
                 .child(
                     v_flex().gap_3()
@@ -390,6 +440,8 @@ impl Gallery {
                                 .child(fps_field)
                                 .child(decoding_field)
                                 .child(particles_field)
+                                .child(pointer_field)
+                                .child(parallax_field)
                                 .child(fullscreen_field)
                                 .child(ignored_field)
                                 .child(Divider::horizontal())
