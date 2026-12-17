@@ -620,3 +620,28 @@ selection, an out-of-range ID and an item hidden by search produced no browser
 requests. The empty library kept its browse action, and Ctrl+R discovered
 synthetic files added after startup. The run used fixtures throughout, with
 isolated display, network and audio state.
+
+### Steam download record and Open in Steam (#2)
+
+- Offline Rust tests parse synthetic `appworkshop_431960.acf` records. They
+  cover installed and waiting items, a new manifest without a newer time, a
+  newer time with the same manifest, details older than the installed copy,
+  zero or missing manifests, partial, empty, truncated, unbalanced and
+  unterminated records, another app's record, 100,000 balanced nested blocks
+  refused by the depth limit without recursion, oversized files and tokens,
+  invalid IDs, times and manifests, conflicting duplicates, escapes, comments,
+  key case, symlinks and a FIFO. A sentinel account ID in the `subscribedby`
+  field never appears in parsed data, errors or `--scan` output. A
+  four-library scan takes each item's dates only from its own library's
+  record, even when an earlier library has a record but no content folder, and
+  falls back to file times without one.
+- GPUI tests show the Steam row only with a record, and reach and activate
+  **Open in Steam** by keyboard, which hands off
+  `steam://openurl/https://steamcommunity.com/sharedfiles/filedetails/?id=…`.
+- In a private headless Sway at 1280 × 800 and 1280 × 1100, the real gallery
+  read a synthetic Steam library and record. The inspector showed Updated
+  2023-11-14 from the record, **Update waiting** and its Refresh hint.
+  Shift+Tab focused **Open in Steam**, and Enter sent the `steam://openurl`
+  URL to a stub opener. The sandbox had no network and a private D-Bus, so
+  the real Steam client was not opened; confirming that it shows the page
+  with Subscribe and rating controls needs a signed-in Steam.

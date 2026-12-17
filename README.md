@@ -32,12 +32,22 @@ reloads. Gallery appearance, sidebar width and sort order are saved in
 The gallery browses installed files offline. **Browse Steam Workshop** (Alt+W)
 opens Wallpaper Engine’s Workshop in your browser for search, pages, and
 previews. **Open Workshop page** (Alt+Shift+W) opens the selected installed
-item’s page. Use Steam for subscriptions, downloads, updates and voting where
+item’s page in your browser, and **Open in Steam** opens the same page in the
+Steam app. Use Steam for subscriptions, downloads, updates and voting where
 available. After Steam finishes downloading, use **Refresh** (Ctrl+R) to
-rescan installed files. Inspector dates come from local files or metadata.
+rescan installed files.
 
-In-app discovery, Workshop ratings, authors, published update dates, download
-status and account actions remain tracked in
+The inspector’s Updated date is when the installed version was published on
+the Workshop, read from Steam’s local download record
+(`steamapps/workshop/appworkshop_431960.acf` in the item’s library). Its Steam
+row says **Downloaded**, or **Update waiting** when the record lists a newer
+version than the installed one. Without a record, Updated falls back to the
+files’ times and the Steam row is hidden. The gallery keeps only that date and
+the waiting flag from the record, never the account that subscribed, and makes
+no network requests itself.
+
+In-app discovery, Workshop ratings, authors and account actions remain
+tracked in
 [#2](https://github.com/poipoi300/wpe-gallery/issues/2).
 [Workshop search](https://partner.steamgames.com/doc/webapi/IPublishedFileService#QueryFiles)
 requires a user Web API key. The

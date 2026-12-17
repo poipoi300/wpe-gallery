@@ -21,6 +21,8 @@ project drafts have a separate offline workflow for folder import, image,
 video and web template creation, asset management, metadata edits and export.
 Asset authoring uses external tools, opened with a configurable command.
 The gallery can open Wallpaper Engine’s Workshop or an installed item’s page
-in the browser on request. Workshop publishing, in-app subscription management
-and additional playback policies are tracked as future issues. No Steam account
-integration.
+in the browser, or the item’s page in the Steam app, on request. It reads
+Steam’s local download record for installed versions’ Workshop dates and
+waiting updates, never the account. Workshop publishing, in-app subscription
+management and additional playback policies are tracked as future issues. No
+Steam account integration, and the gallery itself makes no network requests.

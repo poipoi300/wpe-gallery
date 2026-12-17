@@ -63,9 +63,13 @@ The right-hand inspector contains the display menu and settings gear. Drag its d
 
 **Browse Steam Workshop** (Alt+W) stays available in the wrapping header with
 an empty library. **Open Workshop page** (Alt+Shift+W) appears under a valid
-Workshop ID in the inspector. Both use secondary buttons with an external-link
-icon and open the browser on activation. Enter activates a focused Workshop
-button, and Escape returns focus to the gallery.
+Workshop ID in the inspector, with **Open in Steam** beside it for the same
+page in the Steam app. All three use secondary buttons with an external-link
+icon and open the browser or Steam on activation. Enter activates a focused
+Workshop button, and Escape returns focus to the gallery. When the item’s
+library has Steam’s download record, a Steam row above the Workshop ID reads
+Downloaded or Update waiting; Update waiting adds a muted line pointing to
+Refresh. The row never claims an item is up to date.
 
 In a dialog with a scrolling area (Wallpaper playback, Playlists and schedules, Local projects and its project and file lists), moving keyboard focus to a control scrolls the area by the least amount that shows the control's whole row or field, label included. Mouse scrolling never moves focus, and the area doesn't jump back until focus moves again.
 
