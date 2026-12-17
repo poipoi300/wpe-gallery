@@ -19,7 +19,7 @@ Wallpaper Engine (app 431960), its assets, and downloaded Workshop items.
 - Persistent independent output assignments; one renderer process for all outputs.
 - Atomic configuration writes; seamless renderer swap through a systemd reload.
 
-The library opens directly on the grid with a browsing bar for search, scope (All wallpapers, Favourites and named collections), Filters, Sort, Refresh and diagnostics when skipped folders or collections errors occur. Drag the divider to resize the inspector.
+The library opens directly on the grid with a browsing bar for search, scope (All wallpapers, Favourites and named collections), Filters, Sort, Refresh and diagnostics when skipped folders, collections errors, or renderer compatibility warnings occur. Drag the divider to resize the inspector.
 Its display menu sets the Apply target. The pearl outline marks the wallpaper
 being inspected, the pearl star marks favourites, and the **On** badge marks the target display’s saved assignment.
 The gear controls thumbnail size, artwork edge lighting, Safe only and review
@@ -57,6 +57,7 @@ Diagnostics:
 ```sh
 wpe-gallery --scan                    # JSON library, metadata, warnings, outputs
 wpe-gallery --select 1234567890       # initially select an installed Workshop ID
+wpe-gallery --diagnose-renderer       # read-only ELF linkage check for CEF web startup (#9)
 WPE_GALLERY_LOG=info wpe-gallery      # GPUI/renderer log (default: warn) on stderr
 ```
 
@@ -133,6 +134,36 @@ the launcher rejects nonempty maps instead of misapplying one output's values to
 all wallpapers. Service-start success does not guarantee a wallpaper will render:
 inspect `journalctl --user -u linux-wallpaperengine.service` for renderer failures.
 
+### Web wallpaper CEF startup note
+
+Some `linux-wallpaperengine` builds (such as Arch Linux `linux-wallpaperengine-git`
+`r643.a0ddce58-2` with glibc 2.44) link `libc.so.6` directly in the executable while
+pulling their bundled `libcef.so` in one level later through
+`liblinux-wallpaperengine-lib.so`. Under glibc's breadth-first symbol search order,
+CEF's `dlsym(RTLD_NEXT, "close")` check during `CefInitialize` fails with
+`close symbol missing` and traps with `SIGTRAP` (status 133). A separate system CEF
+package is not involved because the renderer loads its own bundled `libcef.so`.
+Upstream tracks this link-order defect in
+[Almamu/linux-wallpaperengine#628](https://github.com/Almamu/linux-wallpaperengine/issues/628)
+(see also [CEF #4066](https://github.com/chromiumembedded/cef/issues/4066)).
+
+- **Safe guidance:** Scene and video wallpapers do not initialize CEF and are
+  unaffected. Wait for an upstream link-order fix; do **not** disable the browser
+  sandbox or set global `LD_PRELOAD` / loader overrides.
+- **Diagnostics:** Run `wpe-gallery --diagnose-renderer` (read-only ELF inspection,
+  no execution) to check your installed renderer binary. When this linkage order is
+  detected and your library includes web wallpapers, the gallery surfaces a
+  compatibility notice in the inspector and diagnostics popover, and the supervisor
+  enriches `SIGTRAP` failures with the same guidance while keeping the previous
+  wallpaper active.
+- **Isolated synthetic reproducer:** `python3 -I tests/cef_startup_repro.py --static-only`
+  runs the read-only check; `--isolated-run <headless-env.json>` runs the unmodified
+  renderer on synthetic local web and scene fixtures under a private headless Sway +
+  Xwayland session (never touches Steam, Workshop items, or live services).
+- **Remaining scope:** Synthetic local checks do not validate specific Steam Workshop
+  items (such as `1589757429`), NVIDIA/niri sessions, or live systemd units; those
+  remain tracked under issue `#9`.
+
 ### Seamless swap
 
 `wpe-gallery-launch` stays the unit's main process and supervises the renderer.
@@ -188,6 +219,7 @@ cargo test --locked
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 python3 tests/hash_compatibility.py
+python3 -I tests/test_cef_startup_repro.py
 ```
 
 ### Vendored patches

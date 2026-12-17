@@ -121,3 +121,46 @@ a window-sized multisampled texture and halved the rate; it is an SVG instead.
 tests/gui_pointer.py passes with the Apply button pinned to the details footer.
 Screenshots covered the grid, collapsed and expanded review details, the bottom
 fade with a hovered title scrolling, and Blocked/Unreviewed tile chips.
+
+
+## Issue #9 CEF web startup diagnostic and reproducer
+
+Investigated the web-wallpaper `SIGTRAP` (`close symbol missing`) failure tracked
+by upstream `Almamu/linux-wallpaperengine#628` and CEF `#4066` without modifying
+permanent environments, launcher load paths, packaging flags, or browser sandbox
+settings.
+
+- **Static ELF64 diagnostic (`wpe-gallery --diagnose-renderer`):** Read-only
+  inspection of `/usr/bin/linux-wallpaperengine` resolves the Arch wrapper script
+  to `/opt/linux-wallpaperengine/linux-wallpaperengine` (`r643.a0ddce58-2`),
+  identifies direct `DT_NEEDED` `libc.so.6` ahead of transitive `libcef.so` via
+  `liblinux-wallpaperengine-lib.so` (alongside bundled `/opt/linux-wallpaperengine/libcef.so`),
+  and reports `cef_link_order_affected` with safe user guidance. Offline Rust unit
+  tests and `tests/safety_cli.rs` cover synthetic affected, fixed (`libcef.so`
+  before `libc.so.6`), wrapper, no-CEF, missing, and corrupt binaries without
+  executing them.
+- **Supervisor `SIGTRAP` reporting:** Unit tests in `src/renderer/supervisor.rs`
+  verify that when a launch plan containing a `web` wallpaper traps with `SIGTRAP`
+  before presenting on an affected binary, the supervisor keeps the running
+  wallpaper active and reports the upstream `#628` diagnosis and safe guidance,
+  while non-web `SIGTRAP` failures are not misattributed.
+- **Isolated synthetic reproducer (`tests/cef_startup_repro.py`):** Offline unit
+  tests (`tests/test_cef_startup_repro.py`, 7 tests) verify fixture generation,
+  black-frame rejection and stdlib RGBA/filtered/corrupt PNG decoding, trial
+  classification, isolation refusal guards (socket/symlink/traversal/D-Bus/DISPLAY),
+  process-group cleanup after leader `SIGTRAP`, and stub execution. An isolated
+  headless Sway + private Xwayland + private D-Bus run on AMD Radeon `renderD129`
+  (no Steam, Workshop items, live audio, or live services; child `/proc/<pid>/environ`
+  verified) reproduced `SIGTRAP` (`-5`) with `close symbol missing` on the
+  unmodified renderer for the synthetic web fixture while the synthetic scene
+  baseline rendered a non-blank purple frame (`1024×768`, center `rgb(102, 51, 178)`).
+- **Isolated GPUI UI & pointer regression:** `tests/gui_pointer.py` passed on
+  headless Sway (`5120×1440`, scale `1.25`, `renderD129`). Isolated captures at
+  `1440×900` (default `344px` and narrow `MIN_SIDEBAR = 268px`) verified that
+  scene/video-only libraries show no header warning, mixed libraries surface the
+  matte warning `Renderer warning` diagnostics popover anchored cleanly inside
+  the library pane, and selecting a web wallpaper renders the compact high-contrast
+  matte warning card in the inspector above the metadata rows without clipping.
+- **Remaining open scope for `#9`:** Exact Steam Workshop `1589757429` (DVD
+  Screensaver), NVIDIA/niri sessions, and real systemd service validation remain
+  unverified and keep `#9` open until an upstream link-order fix lands.
