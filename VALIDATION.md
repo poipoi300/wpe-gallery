@@ -234,3 +234,19 @@ settings.
   and saving a 60-second synchronized shuffle produced the expected settings.
   All three tabs were visually checked. No live audio, library, account or
   wallpaper service was used.
+
+## Issue #7 local projects
+
+- Offline Rust tests cover image and video drafts, all four folder import
+  types, packed scenes, metadata conflicts, file and path checks, and
+  no-replace export. The GPUI tests reproduced a path with a trailing space
+  opening the wrong folder and undo carrying text between drafts. Both regressions
+  pass with the local-project dialog.
+- On private headless Sway at 1152×820 with Mesa Radeon, the gallery opened
+  Local projects from the gear and the keyboard. It created drafts from a
+  generated image and video, imported a scratch web project, saved a multiline
+  description, recovered from a missing entry file, and exported a separate
+  copy. The folder and export clipboard paths matched their destinations. Escape
+  returned to the gallery, including after discarding a pointer edit, and the
+  saved metadata appeared after restart. The whitelist and wallpaper assignments
+  were untouched.

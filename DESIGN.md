@@ -69,6 +69,13 @@ Save and Start controls. Ordered entries have named move and remove buttons.
 The inspector footer exposes Stop while automation runs. The dialog gives
 explicit display targeting, local-time and niri requirements, and shortcut scope.
 
+On Linux, **Local projects…** opens from the gear or Ctrl+Shift+J. One dialog
+provides an explicitly labeled source path, local draft selection, and saved
+title and description fields. Copying the draft folder path hands assets off
+to external tools. Refresh from disk reloads edits made there. Save metadata,
+Validate files and Export copy are distinct actions. Validation and copy
+progress stay in the dialog, apart from the installed gallery's safety status.
+
 The inspector fits the entire selected preview in an aspect-aware frame. A favourite toggle sits beside the title. It lists tags, type, content rating, resolution, file size, updated and added dates, Workshop ID, property count, collection memberships (with a “New collection…” dialog), description, verification status and compatibility notes (including unsupported wallpaper types and detected renderer CEF link-order warnings for web wallpapers). Review details expand to show the reviewer, date, notes and hash. The body scrolls independently above the pinned Apply button. Scene properties
 sit below metadata and collections. Each control has a visible default, and
 edited rows offer Reset. Save properties preserves choices for the wallpaper.

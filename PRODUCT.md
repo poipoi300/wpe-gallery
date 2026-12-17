@@ -14,7 +14,10 @@ availability. Preview work must be bounded and idle work minimal.
 ## Stack
 Rust, GPUI, systemd user service, linux-wallpaperengine. MIT licensed.
 ## Scope
-Local installed wallpapers only in v1. Playback settings apply to the shared
-renderer at startup. Playlists, daily schedules and application rules are
-opt-in and run while the gallery is open. Subscription, editing and additional
-playback policies are tracked as future issues. No Steam account integration.
+The gallery browses and applies locally installed wallpapers in v1. Playback
+settings apply to the shared renderer at startup. Playlists, daily schedules
+and application rules are opt-in and run while the gallery is open. Local
+project drafts have a separate offline workflow for folder import, image and
+video creation, metadata edits and export. Asset authoring uses external tools.
+Workshop publishing, subscriptions and additional playback policies are tracked
+as future issues. No Steam account integration.

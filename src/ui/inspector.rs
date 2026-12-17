@@ -217,6 +217,8 @@ impl Gallery {
                 let motion_view = view.downgrade();
                 let playback_view = view.downgrade();
                 let automation_view = view.downgrade();
+                #[cfg(target_os = "linux")]
+                let projects_view = view.downgrade();
                 let popover = cx.weak_entity();
                 v_flex()
                     .w(px(232.))
@@ -294,6 +296,23 @@ impl Gallery {
                             ),
                     )
                     .when(cfg!(target_os = "linux"), |settings| {
+                        #[cfg(target_os = "linux")]
+                        let settings = {
+                            let projects_popover = popover.clone();
+                            settings.child(
+                                Button::new("local-projects")
+                                    .small()
+                                    .label("Local projects…")
+                                    .tooltip("Local projects (Ctrl+Shift+J)")
+                                    .on_click(move |_, window, cx| {
+                                        _ = projects_popover
+                                            .update(cx, |state, cx| state.dismiss(window, cx));
+                                        _ = projects_view.update(cx, |this, cx| {
+                                            this.open_local_projects(window, cx)
+                                        });
+                                    }),
+                            )
+                        };
                         let automation_popover = popover.clone();
                         settings
                             .child(

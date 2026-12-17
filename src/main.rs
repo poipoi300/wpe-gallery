@@ -159,6 +159,7 @@ actions!(
         TogglePreviewMotion,
         OpenPlaybackSettings,
         OpenAutomation,
+        OpenLocalProjects,
         NextPlaylistWallpaper,
         RestoreShortcutProfile
     ]
@@ -1335,6 +1336,8 @@ fn bind_gallery_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-m", TogglePreviewMotion, gallery_keys),
         KeyBinding::new("ctrl-shift-p", OpenPlaybackSettings, gallery_keys),
         KeyBinding::new("ctrl-shift-l", OpenAutomation, gallery_keys),
+        #[cfg(target_os = "linux")]
+        KeyBinding::new("ctrl-shift-j", OpenLocalProjects, gallery_keys),
         KeyBinding::new("ctrl-shift-n", NextPlaylistWallpaper, gallery_keys),
         KeyBinding::new("ctrl-shift-o", RestoreShortcutProfile, gallery_keys),
         KeyBinding::new("enter", Apply, gallery_keys),
