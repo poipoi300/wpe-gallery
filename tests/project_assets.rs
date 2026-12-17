@@ -490,6 +490,7 @@ fn literal_names_with_spaces_and_brackets_count_as_references() {
         "bg.png",
         "a.js",
         "q.png",
+        "it's.png",
         "unused.png",
     ];
     for name in names {
@@ -501,7 +502,7 @@ fn literal_names_with_spaces_and_brackets_count_as_references() {
         br#"<img src="photo (1).jpg"><img src='x,y.png'><img src="img/img[2].png">
 <img src="two%20words.png?v=2"><style>@font-face { src: url("font.woff2") }
 body { background: url(bg.png) }</style><script src="./a.js?v=3"></script>
-<script>load(`q.png#frag`)</script>"#,
+<script>load(`q.png#frag`)</script><img src="it's.png">"#,
     );
     assert_eq!(
         store.assets(draft.id()).unwrap().unreferenced.unwrap(),

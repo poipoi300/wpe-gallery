@@ -1123,9 +1123,10 @@ fn names_in(text: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
         .flat_map(|word| word.split(|byte| *byte == b'/'))
         .filter(|word| !word.is_empty())
         .map(<[u8]>::to_vec);
-    // Quotes and brackets are split separately: a quoted name may hold
-    // parentheses, and `url(...)` may hold an unquoted name.
-    let strings = [&b"\"'`\n"[..], &b"()<>\n"[..]]
+    // Each quote and the brackets are split separately: a quoted name may
+    // hold parentheses or another quote (`"it's.png"`), and `url(...)` may
+    // hold an unquoted name.
+    let strings = [&b"\"\n"[..], &b"'\n"[..], &b"`\n"[..], &b"()<>\n"[..]]
         .into_iter()
         .flat_map(move |delimiters| text.split(move |byte| delimiters.contains(byte)))
         .filter_map(|segment| {
