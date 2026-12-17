@@ -1,4 +1,4 @@
-use wpe_gallery::{backend, library, renderer, safety};
+use wpe_gallery::{backend, browse, collections, library, media, renderer, safety};
 mod grid;
 mod preferences;
 mod preview;
@@ -10,20 +10,55 @@ use anyhow::Context as _;
 use backend::ApplyBackend;
 use futures::StreamExt as _;
 use gpui::*;
-use gpui_component::{Root, VirtualListScrollHandle};
+use gpui_component::{
+    Root, VirtualListScrollHandle,
+    input::{InputEvent, InputState},
+};
 use preferences::Preferences;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 use verification::Verification;
+
+type ScanFn = dyn Fn(&AtomicBool) -> (Vec<library::Wallpaper>, Vec<library::Skipped>) + Send + Sync;
+type VerifyFn =
+    dyn Fn(Vec<(String, PathBuf)>, futures::channel::mpsc::UnboundedSender<Update>) + Send + Sync;
+
+#[derive(Clone)]
+struct GalleryEnv {
+    collections_path: PathBuf,
+    preferences_path: PathBuf,
+    assignments_path: PathBuf,
+    scanner: Arc<ScanFn>,
+    verifier: Arc<VerifyFn>,
+}
+
+impl GalleryEnv {
+    fn live() -> Self {
+        Self {
+            collections_path: collections::path(),
+            preferences_path: Preferences::path(),
+            assignments_path: library::config_path(),
+            scanner: Arc::new(library::scan_with_cancel),
+            verifier: Arc::new(verify_all),
+        }
+    }
+}
+
 struct Gallery {
     items: Vec<library::Wallpaper>,
+    skipped: Vec<library::Skipped>,
     outputs: Vec<backend::Output>,
     output: usize,
     assignments: library::Config,
     prefs: Preferences,
+    env: GalleryEnv,
     // Actual sidebar width after the Kit split has laid out or clamped its panels.
     sidebar_width: f32,
     selected: usize,
@@ -42,6 +77,11 @@ struct Gallery {
     large: preview::Frames,
     large_frame: usize,
     generation: usize,
+    library_generation: u64,
+    refresh_generation: u64,
+    refresh_cancel: Option<Arc<AtomicBool>>,
+    refresh_task: Option<Task<()>>,
+    refreshing: bool,
     large_task: Option<Task<()>>,
     animation: Option<Task<()>>,
     cache_limit: usize,
@@ -56,11 +96,19 @@ struct Gallery {
     scroll_selection: bool,
     last_columns: usize,
     focus: FocusHandle,
+    search_input: Entity<InputState>,
+    _search_subscription: Subscription,
+    query: browse::Query,
+    facets: browse::Facets,
+    scope_counts: browse::ScopeCounts,
+    collections: collections::Collections,
+    collections_error: Option<String>,
+    collections_write_seq: u64,
     safety: Vec<safety::Status>,
     visible: Vec<usize>,
     safe_only: bool,
     safety_task: Option<Task<()>>,
-    recheck_tasks: HashMap<usize, Task<()>>,
+    recheck_tasks: HashMap<String, Task<()>>,
     verification: Verification,
     #[cfg(test)]
     renders: usize,
@@ -75,7 +123,23 @@ enum Update {
     Complete,
     Failed(String),
 }
-actions!(gallery, [Quit, Apply, Next, Previous, Up, Down, NextOutput]);
+actions!(
+    gallery,
+    [
+        Quit,
+        Apply,
+        Next,
+        Previous,
+        Up,
+        Down,
+        NextOutput,
+        FocusSearch,
+        FocusGrid,
+        ClearOrBlurSearch,
+        ToggleFavourite,
+        RefreshLibrary
+    ]
+);
 /// Check every item against the whitelist on a few background threads,
 /// reusing cached hashes of unchanged trees. Results are streamed so progress
 /// and newly verified tiles appear as they finish.
@@ -120,15 +184,44 @@ fn verify_all(
 impl Gallery {
     fn new(
         items: Vec<library::Wallpaper>,
+        skipped: Vec<library::Skipped>,
         outputs: Vec<backend::Output>,
         initial: Option<usize>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let assignments = Self::read_assignments();
-        let prefs = Preferences::read(&Preferences::path()).unwrap_or_else(|e| {
+        Self::new_with_env(
+            items,
+            skipped,
+            outputs,
+            initial,
+            GalleryEnv::live(),
+            window,
+            cx,
+        )
+    }
+
+    fn new_with_env(
+        items: Vec<library::Wallpaper>,
+        skipped: Vec<library::Skipped>,
+        outputs: Vec<backend::Output>,
+        initial: Option<usize>,
+        env: GalleryEnv,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let assignments = Self::read_assignments_at(&env.assignments_path);
+        let prefs = Preferences::read(&env.preferences_path).unwrap_or_else(|e| {
             log::warn!("Cannot read gallery preferences: {e:#}");
             Preferences::default()
         });
+        let (collections, collections_error) = match collections::read(&env.collections_path) {
+            Ok(store) => (store, None),
+            Err(e) => {
+                log::warn!("Cannot read collections: {e:#}");
+                (collections::Collections::default(), Some(format!("{e:#}")))
+            }
+        };
         let selected = initial
             .or_else(|| {
                 let id = &assignments.get(outputs.first()?)?.wallpaper_id;
@@ -136,14 +229,36 @@ impl Gallery {
             })
             .unwrap_or(0);
         let count = items.len();
-        Self {
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search wallpapers…"));
+        let search_subscription = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::Change => {
+                    let text = input.read(cx).value().to_string();
+                    if this.query.text != text {
+                        this.query.text = text;
+                        this.scroll_selection = true;
+                        this.rebuild_visible(cx);
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.focus.focus(window);
+                }
+                _ => {}
+            },
+        );
+        let mut gallery = Self {
             items,
+            skipped,
             outputs,
             selected,
             output: 0,
             assignments,
             sidebar_width: prefs.sidebar_width,
             prefs,
+            env,
             status: String::new(),
             busy: false,
             pool: preview::Pool::new(),
@@ -154,6 +269,11 @@ impl Gallery {
             large: Vec::new(),
             large_frame: 0,
             generation: 0,
+            library_generation: 0,
+            refresh_generation: 0,
+            refresh_cancel: None,
+            refresh_task: None,
+            refreshing: false,
             large_task: None,
             animation: None,
             cache_limit: 256,
@@ -166,6 +286,14 @@ impl Gallery {
             scroll_selection: true,
             last_columns: 0,
             focus: cx.focus_handle(),
+            search_input,
+            _search_subscription: search_subscription,
+            query: browse::Query::default(),
+            facets: browse::Facets::default(),
+            scope_counts: browse::ScopeCounts::default(),
+            collections,
+            collections_error,
+            collections_write_seq: 0,
             safety: vec![safety::Status::unreviewed("Checking reviews…"); count],
             visible: Vec::new(),
             safe_only: true,
@@ -177,19 +305,56 @@ impl Gallery {
             },
             #[cfg(test)]
             renders: 0,
-        }
+        };
+        gallery.recompute_browse_metadata();
+        gallery
     }
-    fn read_assignments() -> library::Config {
-        library::load_config(&library::config_path()).unwrap_or_else(|e| {
+
+    fn read_assignments_at(path: &std::path::Path) -> library::Config {
+        library::load_config(path).unwrap_or_else(|e| {
             log::warn!("Cannot read saved display assignments: {e:#}");
             library::Config::default()
         })
     }
 
+    fn reload_external_state(&mut self, cx: &mut Context<Self>) {
+        self.assignments = Self::read_assignments_at(&self.env.assignments_path);
+        match collections::read(&self.env.collections_path) {
+            Ok(store) => {
+                let changed = self.collections != store || self.collections_error.is_some();
+                self.collections = store;
+                self.collections_error = None;
+                self.reconcile_scope();
+                if changed {
+                    self.rebuild_visible(cx);
+                    return;
+                }
+            }
+            Err(e) => {
+                let err = format!("{e:#}");
+                let changed = self.collections_error.as_deref() != Some(err.as_str());
+                self.collections_error = Some(err);
+                self.reconcile_scope();
+                if changed {
+                    self.rebuild_visible(cx);
+                    return;
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn set_preference(&mut self, change: impl Fn(&mut Preferences)) {
         change(&mut self.prefs);
-        if let Err(e) = Preferences::update(&Preferences::path(), change) {
+        if let Err(e) = Preferences::update(&self.env.preferences_path, change) {
             log::warn!("Cannot save gallery preferences: {e:#}");
+        }
+    }
+
+    fn sort(&self) -> browse::Sort {
+        browse::Sort {
+            key: self.prefs.sort_key,
+            descending: self.prefs.sort_descending,
         }
     }
 
@@ -203,11 +368,56 @@ impl Gallery {
         self.safety[index].allowed && self.items[index].unsupported.is_none()
     }
 
+    fn allowed_by_safety(&self, index: usize) -> bool {
+        !self.safe_only || self.can_apply(index)
+    }
+
+    fn selected_visible(&self) -> Option<usize> {
+        (self.selected < self.items.len() && self.visible.contains(&self.selected))
+            .then_some(self.selected)
+    }
+
+    fn has_diagnostics(&self) -> bool {
+        !self.skipped.is_empty() || self.collections_error.is_some()
+    }
+
+    fn reconcile_scope(&mut self) {
+        if self.collections_error.is_some() {
+            if !matches!(self.query.scope, browse::Scope::All) {
+                self.query.scope = browse::Scope::All;
+                self.scroll_selection = true;
+            }
+            return;
+        }
+        if let browse::Scope::Collection(name) = &self.query.scope
+            && !self.collections.collections.contains_key(name)
+        {
+            self.query.scope = browse::Scope::All;
+            self.scroll_selection = true;
+        }
+    }
+
+    fn recompute_browse_metadata(&mut self) {
+        let safe_only = self.safe_only;
+        let items = &self.items;
+        let safety = &self.safety;
+        let allowed =
+            |i: usize| !safe_only || (safety[i].allowed && items[i].unsupported.is_none());
+        self.scope_counts = browse::scope_counts(items, allowed, &self.collections);
+        self.facets = browse::facets(items, allowed, &self.collections, &self.query);
+    }
+
     fn rebuild_visible(&mut self, cx: &mut Context<Self>) {
         let was_shown = self.visible.contains(&self.selected);
-        self.visible = (0..self.items.len())
-            .filter(|i| !self.safe_only || self.can_apply(*i))
-            .collect();
+        let sort = self.sort();
+        self.visible = browse::visible(
+            &self.items,
+            |i| self.allowed_by_safety(i),
+            &self.collections,
+            &self.query,
+            sort,
+        );
+        self.recompute_browse_metadata();
         let shown = self.visible.contains(&self.selected);
         if !shown {
             self.large_task.take();
@@ -227,6 +437,314 @@ impl Gallery {
         }
         cx.notify();
     }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |state, cx| {
+            state.focus(window, cx);
+        });
+    }
+
+    fn clear_or_blur_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_input.read(cx).value().is_empty() {
+            self.search_input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+            });
+            self.query.text.clear();
+            self.scroll_selection = true;
+            self.rebuild_visible(cx);
+        } else {
+            self.focus.focus(window);
+        }
+    }
+
+    fn set_scope(&mut self, scope: browse::Scope, cx: &mut Context<Self>) {
+        if self.query.scope != scope {
+            self.query.scope = scope;
+            self.scroll_selection = true;
+            self.rebuild_visible(cx);
+        }
+    }
+
+    fn toggle_kind_filter(&mut self, kind: &str, cx: &mut Context<Self>) {
+        if !self.query.kinds.remove(kind) {
+            self.query.kinds.insert(kind.to_owned());
+        }
+        self.scroll_selection = true;
+        self.rebuild_visible(cx);
+    }
+
+    fn toggle_rating_filter(&mut self, rating: browse::ContentRating, cx: &mut Context<Self>) {
+        if !self.query.ratings.remove(&rating) {
+            self.query.ratings.insert(rating);
+        }
+        self.scroll_selection = true;
+        self.rebuild_visible(cx);
+    }
+
+    fn toggle_resolution_filter(&mut self, res: browse::ResolutionClass, cx: &mut Context<Self>) {
+        if !self.query.resolutions.remove(&res) {
+            self.query.resolutions.insert(res);
+        }
+        self.scroll_selection = true;
+        self.rebuild_visible(cx);
+    }
+
+    fn toggle_tag_filter(&mut self, tag: &str, cx: &mut Context<Self>) {
+        if !self.query.tags.remove(tag) {
+            self.query.tags.insert(tag.to_owned());
+        }
+        self.scroll_selection = true;
+        self.rebuild_visible(cx);
+    }
+
+    fn clear_filters(&mut self, cx: &mut Context<Self>) {
+        self.query.clear_filters();
+        self.scroll_selection = true;
+        self.rebuild_visible(cx);
+    }
+
+    fn clear_search_and_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.query.clear_search_and_filters();
+        self.scroll_selection = true;
+        self.rebuild_visible(cx);
+    }
+
+    fn set_sort_key(&mut self, key: browse::SortKey, cx: &mut Context<Self>) {
+        if self.prefs.sort_key != key {
+            self.set_preference(|p| p.sort_key = key);
+            self.scroll_selection = true;
+            self.rebuild_visible(cx);
+        }
+    }
+
+    fn toggle_sort_direction(&mut self, cx: &mut Context<Self>) {
+        let next = !self.prefs.sort_descending;
+        self.set_preference(|p| p.sort_descending = next);
+        self.scroll_selection = true;
+        self.rebuild_visible(cx);
+    }
+
+    fn mutate_collections<R>(
+        &mut self,
+        report_in_status: bool,
+        op: impl FnOnce(&mut collections::Collections) -> std::result::Result<R, String>,
+        after_update: impl FnOnce(&mut Self, &R),
+        cx: &mut Context<Self>,
+    ) -> std::result::Result<R, String> {
+        if let Some(err) = &self.collections_error {
+            let msg = format!("Collections unavailable: {err}");
+            if report_in_status {
+                self.status = msg.clone();
+                cx.notify();
+            }
+            return Err(msg);
+        }
+        match collections::update(&self.env.collections_path, op) {
+            Ok((updated, out)) => {
+                self.collections_write_seq = self.collections_write_seq.wrapping_add(1);
+                self.collections = updated;
+                self.collections_error = None;
+                after_update(self, &out);
+                self.reconcile_scope();
+                self.rebuild_visible(cx);
+                Ok(out)
+            }
+            Err(collections::UpdateError::Validation(msg)) => {
+                if report_in_status {
+                    self.status = msg.clone();
+                    cx.notify();
+                }
+                Err(msg)
+            }
+            Err(collections::UpdateError::Storage(err)) => {
+                let msg = format!("{err:#}");
+                self.collections_error = Some(msg.clone());
+                self.reconcile_scope();
+                if report_in_status {
+                    self.status = format!("Cannot save collections: {msg}");
+                }
+                self.rebuild_visible(cx);
+                Err(msg)
+            }
+        }
+    }
+
+    fn toggle_selected_favourite(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.selected_visible() else {
+            return;
+        };
+        let id = self.items[index].id.clone();
+        self.toggle_favourite_id(&id, cx);
+    }
+
+    fn toggle_favourite_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        let id = id.to_owned();
+        if let Ok(added) = self.mutate_collections(true, |c| c.toggle_favourite(&id), |_, _| {}, cx)
+        {
+            self.status = if added {
+                "Added to favourites".into()
+            } else {
+                "Removed from favourites".into()
+            };
+            cx.notify();
+        }
+    }
+
+    fn create_collection(
+        &mut self,
+        raw_name: &str,
+        initial_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> std::result::Result<(), String> {
+        let raw_name = raw_name.to_owned();
+        let initial_id = initial_id.map(str::to_owned);
+        self.mutate_collections(
+            false,
+            |c| c.create_collection(&raw_name, initial_id.as_deref()),
+            |_, _| {},
+            cx,
+        )
+        .map(|name| {
+            self.status = format!("Created collection \"{name}\"");
+            cx.notify();
+        })
+    }
+
+    fn rename_collection(
+        &mut self,
+        old_name: &str,
+        raw_new_name: &str,
+        cx: &mut Context<Self>,
+    ) -> std::result::Result<(), String> {
+        let old = old_name.to_owned();
+        let new_raw = raw_new_name.to_owned();
+        let renamed = self.mutate_collections(
+            false,
+            |c| c.rename_collection(&old, &new_raw),
+            |this, renamed| {
+                if matches!(&this.query.scope, browse::Scope::Collection(cur) if cur == &old) {
+                    this.query.scope = browse::Scope::Collection(renamed.clone());
+                }
+            },
+            cx,
+        )?;
+        self.status = format!("Renamed collection to \"{renamed}\"");
+        cx.notify();
+        Ok(())
+    }
+
+    fn delete_collection(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> std::result::Result<(), String> {
+        let target = name.to_owned();
+        self.mutate_collections(false, |c| c.delete_collection(&target), |_, _| {}, cx)?;
+        self.status = format!("Deleted collection \"{target}\"");
+        cx.notify();
+        Ok(())
+    }
+
+    fn toggle_collection_membership(&mut self, name: &str, id: &str, cx: &mut Context<Self>) {
+        let name = name.to_owned();
+        let id = id.to_owned();
+        let _ = self.mutate_collections(true, |c| c.toggle_membership(&name, &id), |_, _| {}, cx);
+    }
+
+    fn refresh_library(&mut self, cx: &mut Context<Self>) {
+        if let Some(prev) = self.refresh_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        let refresh_gen = self.refresh_generation;
+        let write_seq = self.collections_write_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.refresh_cancel = Some(cancel.clone());
+        self.refreshing = true;
+        cx.notify();
+
+        let scanner = self.env.scanner.clone();
+        let collections_path = self.env.collections_path.clone();
+        let job = cx.background_executor().spawn(async move {
+            let (items, skipped) = scanner(&cancel);
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let collections_result = collections::read(&collections_path);
+            Some((items, skipped, collections_result))
+        });
+
+        self.refresh_task = Some(cx.spawn(async move |this, cx| {
+            let Some((items, skipped, collections_result)) = job.await else {
+                return;
+            };
+            _ = this.update(cx, |this, cx| {
+                if this.refresh_generation != refresh_gen {
+                    return;
+                }
+                this.refreshing = false;
+                this.refresh_cancel = None;
+                this.replace_items(items, skipped, collections_result, write_seq, cx);
+            });
+        }));
+    }
+
+    fn replace_items(
+        &mut self,
+        items: Vec<library::Wallpaper>,
+        skipped: Vec<library::Skipped>,
+        collections_result: anyhow::Result<collections::Collections>,
+        write_seq_at_start: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let selected_id = self.items.get(self.selected).map(|i| i.id.clone());
+
+        self.library_generation = self.library_generation.wrapping_add(1);
+        self.generation = self.generation.wrapping_add(1);
+        self.large_task.take();
+        self.drop_large(cx);
+        self.thumbnail_tasks.clear();
+        for (_, thumb) in self.thumbnails.drain() {
+            if let Some(frame) = thumb.preview {
+                frame.release(cx);
+            }
+        }
+        self.requested.clear();
+        self.visible.clear();
+        self.hovered = None;
+        self.marquee_wake.borrow_mut().take();
+        self.recheck_tasks.clear();
+
+        self.items = items;
+        self.skipped = skipped;
+        self.assignments = Self::read_assignments_at(&self.env.assignments_path);
+
+        let effective_collections = if self.collections_write_seq == write_seq_at_start {
+            collections_result
+        } else {
+            collections::read(&self.env.collections_path)
+        };
+        match effective_collections {
+            Ok(store) => {
+                self.collections = store;
+                self.collections_error = None;
+            }
+            Err(e) => {
+                self.collections_error = Some(format!("{e:#}"));
+            }
+        }
+        self.reconcile_scope();
+
+        self.selected = selected_id
+            .and_then(|id| self.items.iter().position(|i| i.id == id))
+            .unwrap_or(0);
+        self.scroll_selection = true;
+        self.refresh_safety(cx);
+    }
+
     fn refresh_safety(&mut self, cx: &mut Context<Self>) {
         self.recheck_tasks.clear();
         self.verification = Verification::Checking {
@@ -241,9 +759,10 @@ impl Gallery {
             .map(|i| (i.id.clone(), i.directory.clone()))
             .collect();
         let (sender, receiver) = futures::channel::mpsc::unbounded();
+        let verifier = self.env.verifier.clone();
         let worker = cx
             .background_executor()
-            .spawn(async move { verify_all(items, sender) });
+            .spawn(async move { verifier(items, sender) });
         self.listen(receiver, Some(worker), cx);
     }
     /// Apply verification results on the foreground executor. The task is
@@ -255,28 +774,38 @@ impl Gallery {
         worker: Option<Task<()>>,
         cx: &mut Context<Self>,
     ) {
+        let lib_gen = self.library_generation;
         let mut batches = updates.ready_chunks(256);
         self.safety_task = Some(cx.spawn(async move |this, cx| {
             let _worker = worker;
             while let Some(batch) = batches.next().await {
                 let applied = this.update(cx, |this, cx| {
+                    if this.library_generation != lib_gen {
+                        return false;
+                    }
                     for update in batch {
-                        this.apply_update(update);
+                        this.apply_update(lib_gen, update);
                     }
                     this.rebuild_visible(cx);
+                    true
                 });
-                if applied.is_err() {
+                if !matches!(applied, Ok(true)) {
                     break;
                 }
             }
         }));
     }
-    fn apply_update(&mut self, update: Update) {
+    fn apply_update(&mut self, lib_gen: u64, update: Update) {
+        if self.library_generation != lib_gen {
+            return;
+        }
         match update {
             Update::Item(index, status) => {
-                self.safety[index] = status;
-                if let Verification::Checking { completed, .. } = &mut self.verification {
-                    *completed += 1;
+                if let Some(slot) = self.safety.get_mut(index) {
+                    *slot = status;
+                    if let Verification::Checking { completed, .. } = &mut self.verification {
+                        *completed += 1;
+                    }
                 }
             }
             Update::Complete => {
@@ -296,37 +825,52 @@ impl Gallery {
             }
         }
     }
-    /// Re-read the whitelist and fully re-hash one item, bypassing the hash
-    /// cache, e.g. after Apply refused it.
-    fn recheck(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(item) = self.items.get(index) else {
+    /// Re-read the whitelist and fully re-hash one item by Workshop ID, bypassing the hash
+    /// cache, e.g. after Apply refused it. Results from an older `library_generation` are ignored.
+    fn recheck_by_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(item) = self.items.iter().find(|i| i.id == id) else {
             return;
         };
-        let (id, directory) = (item.id.clone(), item.directory.clone());
+        let (id, directory, lib_gen) = (
+            item.id.clone(),
+            item.directory.clone(),
+            self.library_generation,
+        );
+        let bg_id = id.clone();
         let job = cx.background_executor().spawn(async move {
             // The cached record may be what showed a stale Safe badge; drop it
             // so the next verification pass rehashes this item too.
             let cache = safety::HashCache::shared();
-            cache.retain(|cached| cached != id);
+            cache.retain(|cached| cached != bg_id);
             if let Err(e) = cache.flush() {
                 log::warn!("Cannot save hash cache: {e:#}");
             }
             match safety::read_whitelist(&safety::whitelist_path()) {
-                Ok(reviews) => {
-                    safety::assess_installed(&reviews, &id, &directory, &library::libraries(), None)
-                }
+                Ok(reviews) => safety::assess_installed(
+                    &reviews,
+                    &bg_id,
+                    &directory,
+                    &library::libraries(),
+                    None,
+                ),
                 Err(e) => safety::Status::unreviewed(format!("Could not load whitelist: {e:#}")),
             }
         });
+        let task_id = id.clone();
         let task = cx.spawn(async move |this, cx| {
             let status = job.await;
             _ = this.update(cx, |this, cx| {
-                this.recheck_tasks.remove(&index);
-                this.safety[index] = status;
-                this.rebuild_visible(cx);
+                this.recheck_tasks.remove(&task_id);
+                if this.library_generation != lib_gen {
+                    return;
+                }
+                if let Some(index) = this.items.iter().position(|i| i.id == task_id) {
+                    this.safety[index] = status;
+                    this.rebuild_visible(cx);
+                }
             });
         });
-        self.recheck_tasks.insert(index, task);
+        self.recheck_tasks.insert(id, task);
     }
     fn move_selection(&mut self, step: grid::Step, cx: &mut Context<Self>) {
         if self.visible.is_empty() {
@@ -410,14 +954,23 @@ impl Gallery {
             return thumbnail.preview.clone();
         }
         if !self.thumbnail_tasks.contains_key(&index)
-            && let Some(path) = self.items[index].preview.clone()
+            && let Some(path) = self.items.get(index).and_then(|i| i.preview.clone())
             && let Some(receiver) = self
                 .pool
                 .request(path, preview::PreviewSize::Tile(self.tile_pixels))
         {
+            let lib_gen = self.library_generation;
             let task = cx.spawn(async move |this, cx| {
                 if let Ok(result) = receiver.await {
                     _ = this.update(cx, |this, cx| {
+                        if this.library_generation != lib_gen {
+                            if let Ok(frames) = result {
+                                for frame in frames {
+                                    frame.release(cx);
+                                }
+                            }
+                            return;
+                        }
                         this.thumbnail_tasks.remove(&index);
                         let preview = result.ok().and_then(|frames| frames.into_iter().next());
                         this.thumbnails.insert(
@@ -462,25 +1015,27 @@ impl Gallery {
         if self.busy {
             return;
         }
+        let Some(selected) = self.selected_visible() else {
+            return;
+        };
         let Some(output) = self.outputs.get(self.output) else {
             self.status = "No connected output. Reopen after connecting a display.".into();
             cx.notify();
             return;
         };
-        let Some(item) = self.items.get(self.selected) else {
-            return;
-        };
+        let item = &self.items[selected];
         if let Some(reason) = &item.unsupported {
             self.status = format!("Apply unavailable: {reason}");
             cx.notify();
             return;
         }
-        if !self.safety[self.selected].allowed {
-            self.status = format!("Apply refused: {}", self.safety[self.selected].reason);
+        if !self.safety[selected].allowed {
+            self.status = format!("Apply refused: {}", self.safety[selected].reason);
             cx.notify();
             return;
         }
-        let (output, id, index) = (output.clone(), item.id.clone(), self.selected);
+        let (output, id) = (output.clone(), item.id.clone());
+        let bg_id = id.clone();
         self.busy = true;
         self.status = "Applying wallpaper…".into();
         cx.notify();
@@ -488,7 +1043,7 @@ impl Gallery {
         // gallery's status is only a hint and never authorizes Apply.
         let job = cx.background_executor().spawn(async move {
             backend::Platform
-                .apply(&output, &id)
+                .apply(&output, &bg_id)
                 .map(|_| output.label().to_owned())
                 .map_err(|e| format!("{e:#}"))
         });
@@ -497,9 +1052,9 @@ impl Gallery {
             _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 // Reload assignments so the UI reflects either the new assignment or a rollback.
-                this.assignments = Self::read_assignments();
+                this.assignments = Self::read_assignments_at(&this.env.assignments_path);
                 if result.is_err() {
-                    this.recheck(index, cx);
+                    this.recheck_by_id(&id, cx);
                 }
                 this.status = match result {
                     Ok(o) => format!("Applied to {o}"),
@@ -545,6 +1100,27 @@ fn init_logging() {
         log::set_max_level(level);
     }
 }
+fn bind_gallery_keys(cx: &mut App) {
+    let gallery_keys = Some("Gallery && !Input && !Dialog && !Popover && !PopupMenu");
+    cx.bind_keys([
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new(
+            "ctrl-f",
+            FocusSearch,
+            Some("Gallery && !Dialog && !Popover && !PopupMenu"),
+        ),
+        KeyBinding::new("enter", FocusGrid, Some("SearchInput && !Dialog")),
+        KeyBinding::new("escape", ClearOrBlurSearch, Some("SearchInput && !Dialog")),
+        KeyBinding::new("ctrl-d", ToggleFavourite, gallery_keys),
+        KeyBinding::new("ctrl-r", RefreshLibrary, gallery_keys),
+        KeyBinding::new("enter", Apply, gallery_keys),
+        KeyBinding::new("right", Next, gallery_keys),
+        KeyBinding::new("left", Previous, gallery_keys),
+        KeyBinding::new("up", Up, gallery_keys),
+        KeyBinding::new("down", Down, gallery_keys),
+        KeyBinding::new("tab", NextOutput, gallery_keys),
+    ]);
+}
 fn main() -> anyhow::Result<()> {
     init_logging();
     let args: Vec<_> = std::env::args().collect();
@@ -565,11 +1141,14 @@ fn main() -> anyhow::Result<()> {
     let (items, warnings) = library::scan();
     let outputs = backend::outputs();
     if args.iter().any(|a| a == "--scan") {
+        let warning_strings: Vec<String> = warnings.iter().map(ToString::to_string).collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(
-                &serde_json::json!({"wallpapers":items,"outputs":outputs,"warnings":warnings})
-            )?
+            serde_json::to_string_pretty(&serde_json::json!({
+                "wallpapers": items,
+                "outputs": outputs,
+                "warnings": warning_strings,
+            }))?
         );
         return Ok(());
     }
@@ -587,16 +1166,7 @@ fn main() -> anyhow::Result<()> {
         .with_assets(gpui_component_assets::Assets)
         .run(move |cx: &mut App| {
             ui::init(cx);
-            let gallery_keys = Some("Gallery && !Popover && !PopupMenu");
-            cx.bind_keys([
-                KeyBinding::new("ctrl-q", Quit, None),
-                KeyBinding::new("enter", Apply, gallery_keys),
-                KeyBinding::new("right", Next, gallery_keys),
-                KeyBinding::new("left", Previous, gallery_keys),
-                KeyBinding::new("up", Up, gallery_keys),
-                KeyBinding::new("down", Down, gallery_keys),
-                KeyBinding::new("tab", NextOutput, gallery_keys),
-            ]);
+            bind_gallery_keys(cx);
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -620,12 +1190,12 @@ fn main() -> anyhow::Result<()> {
                 },
                 |window, cx| {
                     let gallery = cx.new(|cx| {
-                        let mut gallery = Gallery::new(items, outputs, initial, cx);
+                        let mut gallery =
+                            Gallery::new(items, warnings, outputs, initial, window, cx);
                         gallery.focus.focus(window);
                         cx.observe_window_activation(window, |this, window, cx| {
                             if window.is_window_active() {
-                                this.assignments = Gallery::read_assignments();
-                                cx.notify();
+                                this.reload_external_state(cx);
                             }
                         })
                         .detach();
@@ -644,22 +1214,50 @@ fn main() -> anyhow::Result<()> {
 mod tests {
     // Not `super::*`: GPUI's glob export includes a `test` macro that would
     // shadow the built-in attribute `#[gpui::test]` expands to.
-    use super::{Gallery, PathBuf, Update, Verification, library, safety, ui};
-    use gpui::TestAppContext;
-    use std::{cell::Cell, rc::Rc};
+    use super::{
+        Arc, AtomicBool, Gallery, GalleryEnv, PathBuf, Root, Update, Verification,
+        bind_gallery_keys, browse, collections, library, media, safety, ui,
+    };
+    use gpui::{AppContext, Entity, TestAppContext, VisualTestContext, WindowHandle};
+    use std::{cell::Cell, fs, rc::Rc};
+
     fn wallpaper(id: &str) -> library::Wallpaper {
+        wallpaper_with(id, &format!("Fixture {id}"), "scene", &[], "", None)
+    }
+
+    fn wallpaper_with(
+        id: &str,
+        title: &str,
+        kind: &str,
+        tags: &[&str],
+        description: &str,
+        rating: Option<&str>,
+    ) -> library::Wallpaper {
+        let tags: Vec<String> = tags.iter().map(|s| (*s).into()).collect();
+        let resolution = media::Resolution::Fixed {
+            width: 1920,
+            height: 1080,
+        };
+        let meta = browse::SearchMeta::build(title, description, kind, &tags, rating, resolution);
         library::Wallpaper {
             id: id.into(),
             directory: PathBuf::from("/fixture").join(id),
-            title: format!("Fixture {id}"),
-            kind: "scene".into(),
+            title: title.into(),
+            kind: kind.into(),
             unsupported: None,
-            tags: Vec::new(),
-            description: String::new(),
+            tags,
+            description: description.into(),
             properties: serde_json::Value::Null,
             preview: None,
+            content_rating: rating.map(String::from),
+            resolution,
+            size: 1024,
+            updated: Some(1_797_000_000),
+            added: Some(1_796_000_000),
+            meta,
         }
     }
+
     fn safe() -> safety::Status {
         safety::Status {
             label: "Safe",
@@ -668,14 +1266,74 @@ mod tests {
             review: None,
         }
     }
+
+    fn test_env(dir: &std::path::Path) -> GalleryEnv {
+        GalleryEnv {
+            collections_path: dir.join("collections.json"),
+            preferences_path: dir.join("preferences.json"),
+            assignments_path: dir.join("assignments.json"),
+            scanner: Arc::new(|_| (Vec::new(), Vec::new())),
+            // Never touch host whitelist.json, Steam libraries, or ~/.cache/wpe-gallery/hashes.v1.
+            verifier: Arc::new(|items, sender| {
+                for i in 0..items.len() {
+                    let _ = sender.unbounded_send(Update::Item(i, safe()));
+                }
+                let _ = sender.unbounded_send(Update::Complete);
+            }),
+        }
+    }
+
+    fn open_gallery(
+        cx: &mut TestAppContext,
+        items: Vec<library::Wallpaper>,
+        skipped: Vec<library::Skipped>,
+        initial: Option<usize>,
+        env: GalleryEnv,
+    ) -> (WindowHandle<Root>, Entity<Gallery>) {
+        cx.update(|cx| {
+            ui::init(cx);
+            bind_gallery_keys(cx);
+        });
+        let mut handle: Option<Entity<Gallery>> = None;
+        let window = cx.add_window(|window, cx| {
+            let gallery = cx.new(|cx| {
+                let gallery =
+                    Gallery::new_with_env(items, skipped, Vec::new(), initial, env, window, cx);
+                gallery.focus.focus(window);
+                gallery
+            });
+            handle = Some(gallery.clone());
+            Root::new(gallery, window, cx)
+        });
+        (window, handle.unwrap())
+    }
+
+    fn mark_all_safe(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        gallery: &Entity<Gallery>,
+        count: usize,
+    ) {
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| g.listen(receiver, None, cx));
+            })
+            .unwrap();
+        for i in 0..count {
+            sender.unbounded_send(Update::Item(i, safe())).unwrap();
+        }
+        sender.unbounded_send(Update::Complete).unwrap();
+        cx.run_until_parked();
+    }
+
     // Results produced on another thread while the window is idle must reach
     // the root view as a notify that invalidates the window and re-renders it.
     #[gpui::test]
     fn background_verification_rerenders_root_view(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
         let items = vec![wallpaper("1"), wallpaper("2"), wallpaper("3")];
-        cx.update(ui::init);
-        let window = cx.add_window(|_, cx| Gallery::new(items, Vec::new(), Some(0), cx));
-        let gallery = window.root(cx).unwrap();
+        let (window, gallery) = open_gallery(cx, items, Vec::new(), Some(0), test_env(tmp.path()));
         let notifications = Rc::new(Cell::new(0));
         cx.update(|cx| {
             let notifications = notifications.clone();
@@ -686,7 +1344,9 @@ mod tests {
         });
         let (sender, receiver) = futures::channel::mpsc::unbounded();
         window
-            .update(cx, |gallery, _, cx| gallery.listen(receiver, None, cx))
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |gallery, cx| gallery.listen(receiver, None, cx))
+            })
             .unwrap();
         // The selection appears first; later results must still repaint even
         // though they no longer change the selection.
@@ -716,15 +1376,17 @@ mod tests {
             assert_eq!(gallery.selected, 0);
         });
     }
+
     #[gpui::test]
     fn missing_selection_falls_back_only_after_verification(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
         let items = vec![wallpaper("1"), wallpaper("2")];
-        cx.update(ui::init);
-        let window = cx.add_window(|_, cx| Gallery::new(items, Vec::new(), Some(1), cx));
-        let gallery = window.root(cx).unwrap();
+        let (window, gallery) = open_gallery(cx, items, Vec::new(), Some(1), test_env(tmp.path()));
         let (sender, receiver) = futures::channel::mpsc::unbounded();
         window
-            .update(cx, |gallery, _, cx| gallery.listen(receiver, None, cx))
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |gallery, cx| gallery.listen(receiver, None, cx))
+            })
             .unwrap();
         sender.unbounded_send(Update::Item(0, safe())).unwrap();
         cx.run_until_parked();
@@ -736,28 +1398,528 @@ mod tests {
         cx.run_until_parked();
         gallery.read_with(cx, |gallery, _| assert_eq!(gallery.selected, 0));
     }
+
     #[gpui::test]
     fn unsupported_safe_item_is_hidden_in_safe_only_and_cannot_apply(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
         let mut preset = wallpaper("2");
         preset.kind = "preset".into();
         preset.unsupported = Some("Wallpaper Engine presets are not supported.".into());
         let items = vec![wallpaper("1"), preset];
-        cx.update(ui::init);
-        let window = cx.add_window(|_, cx| Gallery::new(items, Vec::new(), Some(1), cx));
-        let gallery = window.root(cx).unwrap();
-        let (sender, receiver) = futures::channel::mpsc::unbounded();
-        window
-            .update(cx, |gallery, _, cx| gallery.listen(receiver, None, cx))
-            .unwrap();
-        sender.unbounded_send(Update::Item(0, safe())).unwrap();
-        sender.unbounded_send(Update::Item(1, safe())).unwrap();
-        sender.unbounded_send(Update::Complete).unwrap();
-        cx.run_until_parked();
+        let (window, gallery) = open_gallery(cx, items, Vec::new(), Some(1), test_env(tmp.path()));
+        mark_all_safe(cx, window, &gallery, 2);
         gallery.read_with(cx, |gallery, _| {
             assert_eq!(gallery.visible, vec![0]);
             assert_eq!(gallery.selected, 0);
             assert!(gallery.can_apply(0));
             assert!(!gallery.can_apply(1));
+        });
+    }
+
+    #[gpui::test]
+    fn search_input_filters_and_hidden_selection_blocks_actions(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let items = vec![
+            wallpaper_with(
+                "1001",
+                "Aurora Sky",
+                "scene",
+                &["Nature"],
+                "Green lights",
+                Some("Everyone"),
+            ),
+            wallpaper_with(
+                "2002",
+                "Cyber City",
+                "video",
+                &["Sci-Fi"],
+                "Rainy neon",
+                Some("Mature"),
+            ),
+        ];
+        let (window, gallery) = open_gallery(cx, items, Vec::new(), Some(0), test_env(tmp.path()));
+        mark_all_safe(cx, window, &gallery, 2);
+
+        // Typing into search Input filters the grid
+        window
+            .update(cx, |_, window, cx| {
+                let search = gallery.read(cx).search_input.clone();
+                search.update(cx, |state, cx| state.set_value("cyber", window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        gallery.read_with(cx, |g, _| {
+            assert_eq!(g.visible, vec![1]);
+            assert_eq!(g.selected, 1);
+        });
+
+        // Search with zero matches leaves selected_visible() == None; Ctrl+D / Apply must no-op
+        window
+            .update(cx, |_, window, cx| {
+                let search = gallery.read(cx).search_input.clone();
+                search.update(cx, |state, cx| state.set_value("no-such-match", window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| {
+                    assert_eq!(g.visible.len(), 0);
+                    assert_eq!(g.selected_visible(), None);
+                    g.toggle_selected_favourite(cx);
+                    g.apply(cx);
+                });
+            })
+            .unwrap();
+        gallery.read_with(cx, |g, _| {
+            assert!(g.collections.favourites.is_empty());
+            assert!(!g.busy);
+        });
+
+        // Two-step Escape: first clears query, second returns focus to gallery
+        window
+            .update(cx, |_, window, cx| {
+                gallery.update(cx, |g, cx| {
+                    g.focus_search(window, cx);
+                    g.clear_or_blur_search(window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        gallery.read_with(cx, |g, _| {
+            assert!(g.query.text.is_empty());
+            assert_eq!(g.visible, vec![0, 1]);
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| {
+            gallery.update(cx, |g, cx| g.clear_or_blur_search(window, cx));
+        });
+        vcx.update(|window, cx| {
+            assert!(gallery.read(cx).focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn favourites_and_collections_persist_survive_refresh_and_reconcile_scope(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(tmp.path());
+        let items = vec![
+            wallpaper_with("1001", "Aurora", "scene", &["Nature"], "", Some("Everyone")),
+            wallpaper_with("1002", "Breeze", "video", &["Calm"], "", Some("Everyone")),
+        ];
+        let (window, gallery) = open_gallery(cx, items, Vec::new(), Some(0), env.clone());
+        mark_all_safe(cx, window, &gallery, 2);
+
+        // Star 1001 and create collection "Chill" containing 1001
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| {
+                    g.toggle_selected_favourite(cx);
+                    g.create_collection("Chill", Some("1001"), cx).unwrap();
+                    g.set_scope(browse::Scope::Collection("Chill".into()), cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        gallery.read_with(cx, |g, _| {
+            assert!(g.collections.is_favourite("1001"));
+            assert_eq!(g.visible, vec![0]);
+            assert_eq!(g.query.scope, browse::Scope::Collection("Chill".into()));
+        });
+
+        // Disk file reflects both
+        let on_disk = collections::read(&env.collections_path).unwrap();
+        assert!(on_disk.is_favourite("1001"));
+        assert!(on_disk.in_collection("Chill", "1001"));
+
+        // Rename updates active scope
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| {
+                    g.rename_collection("Chill", "Ambient", cx).unwrap();
+                });
+            })
+            .unwrap();
+        gallery.read_with(cx, |g, _| {
+            assert_eq!(g.query.scope, browse::Scope::Collection("Ambient".into()));
+        });
+
+        // Delete resets active scope to All
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| {
+                    g.delete_collection("Ambient", cx).unwrap();
+                });
+            })
+            .unwrap();
+        gallery.read_with(cx, |g, _| {
+            assert_eq!(g.query.scope, browse::Scope::All);
+            assert_eq!(g.visible, vec![0, 1]);
+        });
+    }
+
+    #[gpui::test]
+    fn refresh_while_filtered_carries_selection_by_id_and_ignores_stale_generation(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(tmp.path());
+        let initial_items = vec![
+            wallpaper_with(
+                "1001",
+                "Alpha Star",
+                "scene",
+                &["Space"],
+                "",
+                Some("Everyone"),
+            ),
+            wallpaper_with(
+                "1002",
+                "Beta Star",
+                "scene",
+                &["Space"],
+                "",
+                Some("Everyone"),
+            ),
+        ];
+        let (window, gallery) = open_gallery(cx, initial_items, Vec::new(), Some(1), env.clone());
+
+        // Start verification listener on generation 0, keep sender open to send stale updates later
+        let (old_tx, old_rx) = futures::channel::mpsc::unbounded();
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| {
+                    g.listen(old_rx, None, cx);
+                });
+            })
+            .unwrap();
+        old_tx.unbounded_send(Update::Item(0, safe())).unwrap();
+        old_tx.unbounded_send(Update::Item(1, safe())).unwrap();
+        old_tx.unbounded_send(Update::Complete).unwrap();
+        cx.run_until_parked();
+
+        // Filter by "star" and star item 1002
+        window
+            .update(cx, |_, window, cx| {
+                let search = gallery.read(cx).search_input.clone();
+                search.update(cx, |state, cx| state.set_value("star", window, cx));
+                gallery.update(cx, |g, cx| {
+                    g.choose(1, cx);
+                    g.toggle_selected_favourite(cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // Now simulate a refresh where 1001 was removed, 1003 was added before 1002 (reindexing 1002 -> 0 or 1),
+        // and one skipped diagnostic appeared.
+        let new_items = vec![
+            wallpaper_with(
+                "1002",
+                "Beta Star",
+                "scene",
+                &["Space"],
+                "",
+                Some("Everyone"),
+            ),
+            wallpaper_with(
+                "1003",
+                "Gamma Star",
+                "scene",
+                &["Space"],
+                "",
+                Some("Everyone"),
+            ),
+            wallpaper_with("1004", "Other", "video", &[], "", Some("Everyone")),
+        ];
+        let skipped = vec![library::Skipped {
+            path: PathBuf::from("/fixture/bad"),
+            reason: "invalid project.json".into(),
+        }];
+        let on_disk = collections::read(&env.collections_path);
+        let write_seq = gallery.read_with(cx, |g, _| g.collections_write_seq);
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| {
+                    g.replace_items(new_items, skipped, on_disk, write_seq, cx);
+                });
+            })
+            .unwrap();
+
+        // Old verification sender must NOT corrupt generation 1
+        let old_gen = 0;
+        let _ = old_tx.unbounded_send(Update::Item(
+            0,
+            safety::Status::unreviewed("stale from gen 0"),
+        ));
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, _| {
+                    g.apply_update(
+                        old_gen,
+                        Update::Item(0, safety::Status::unreviewed("stale direct")),
+                    );
+                });
+            })
+            .unwrap();
+
+        // Complete verification for the refreshed library (3 items)
+        mark_all_safe(cx, window, &gallery, 3);
+
+        gallery.read_with(cx, |g, _| {
+            assert_eq!(g.library_generation, 1);
+            // Query "star" remained active; 1002 (index 0) and 1003 (index 1) match, 1004 does not
+            assert_eq!(g.query.text, "star");
+            assert_eq!(g.visible, vec![0, 1]);
+            // Selection carried by Workshop ID "1002" to its new index 0
+            assert_eq!(g.selected, 0);
+            assert_eq!(g.items[g.selected].id, "1002");
+            // Favourite persisted across refresh
+            assert!(g.collections.is_favourite("1002"));
+            // Skipped diagnostic present
+            assert_eq!(g.skipped.len(), 1);
+            assert!(g.has_diagnostics());
+        });
+    }
+
+    #[gpui::test]
+    fn unreadable_collections_blocks_writes_and_recovers_after_refresh(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(tmp.path());
+        fs::write(&env.collections_path, b"{not valid json").unwrap();
+
+        let items = vec![wallpaper("1001")];
+        let (window, gallery) = open_gallery(cx, items, Vec::new(), Some(0), env.clone());
+        mark_all_safe(cx, window, &gallery, 1);
+
+        // Diagnostic surfaced; toggling favourite refuses to overwrite the broken file
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| {
+                    assert!(g.collections_error.is_some());
+                    assert!(g.has_diagnostics());
+                    g.toggle_selected_favourite(cx);
+                    assert!(g.create_collection("Valid", None, cx).is_err());
+                });
+            })
+            .unwrap();
+        assert_eq!(fs::read(&env.collections_path).unwrap(), b"{not valid json");
+
+        // Fix file on disk and refresh -> diagnostic clears and writes work again
+        fs::write(
+            &env.collections_path,
+            br#"{"version":1,"favourites":["1001"],"collections":{}}"#,
+        )
+        .unwrap();
+        let reloaded = collections::read(&env.collections_path);
+        let write_seq = gallery.read_with(cx, |g, _| g.collections_write_seq);
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| {
+                    g.replace_items(vec![wallpaper("1001")], Vec::new(), reloaded, write_seq, cx);
+                });
+            })
+            .unwrap();
+        mark_all_safe(cx, window, &gallery, 1);
+        gallery.read_with(cx, |g, _| {
+            assert!(g.collections_error.is_none());
+            assert!(!g.has_diagnostics());
+            assert!(g.collections.is_favourite("1001"));
+        });
+    }
+
+    #[gpui::test]
+    fn concurrent_local_edit_during_refresh_is_not_clobbered(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(tmp.path());
+        let items = vec![wallpaper("1001")];
+        let (window, gallery) = open_gallery(cx, items, Vec::new(), Some(0), env.clone());
+        mark_all_safe(cx, window, &gallery, 1);
+
+        // Capture pre-edit write_seq and stale empty collections snapshot as if refresh started earlier
+        let write_seq_before = gallery.read_with(cx, |g, _| g.collections_write_seq);
+        let stale_snapshot = Ok(collections::Collections::default());
+
+        // User stars 1001 while refresh is in flight
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| g.toggle_selected_favourite(cx));
+            })
+            .unwrap();
+        // Refresh finishes with the stale pre-edit snapshot; must re-read disk and keep the star!
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| {
+                    g.replace_items(
+                        vec![wallpaper("1001")],
+                        Vec::new(),
+                        stale_snapshot,
+                        write_seq_before,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        mark_all_safe(cx, window, &gallery, 1);
+        gallery.read_with(cx, |g, _| {
+            assert!(g.collections.is_favourite("1001"));
+        });
+    }
+
+    #[gpui::test]
+    fn refresh_with_safe_only_off_clears_stale_selection_and_uses_scanner(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = test_env(tmp.path());
+        env.scanner = Arc::new(|cancel: &AtomicBool| {
+            assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+            (
+                vec![wallpaper_with(
+                    "2001",
+                    "New Arrival",
+                    "video",
+                    &["Fresh"],
+                    "",
+                    None,
+                )],
+                vec![library::Skipped {
+                    path: PathBuf::from("/fixture/corrupt"),
+                    reason: "missing project.json".into(),
+                }],
+            )
+        });
+        let items = vec![wallpaper("1001")];
+        let (window, gallery) = open_gallery(cx, items, Vec::new(), Some(0), env);
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| {
+                    g.safe_only = false;
+                    g.rebuild_visible(cx);
+                    g.refresh_library(cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        gallery.read_with(cx, |g, _| {
+            assert!(!g.refreshing);
+            assert_eq!(g.items.len(), 1);
+            assert_eq!(g.items[0].id, "2001");
+            assert_eq!(g.skipped.len(), 1);
+            assert_eq!(g.visible, vec![0]);
+            assert_eq!(g.selected, 0);
+        });
+    }
+
+    #[gpui::test]
+    fn keymap_dispatch_dialog_focus_restoration_and_relaunch_reload(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(tmp.path());
+        let items = vec![
+            wallpaper_with(
+                "1001",
+                "Aurora Sky",
+                "scene",
+                &["Nature"],
+                "",
+                Some("Everyone"),
+            ),
+            wallpaper_with(
+                "2002",
+                "Cyber City",
+                "video",
+                &["Sci-Fi"],
+                "",
+                Some("Mature"),
+            ),
+        ];
+        let (window, gallery) = open_gallery(cx, items.clone(), Vec::new(), Some(0), env.clone());
+        mark_all_safe(cx, window, &gallery, 2);
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+
+        // Ctrl+D via keymap stars the selected wallpaper
+        vcx.simulate_keystrokes("ctrl-d");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(gallery.read(cx).collections.is_favourite("1001"));
+        });
+
+        // Ctrl+F focuses search; typing filters; Enter returns focus to gallery without applying
+        vcx.simulate_keystrokes("ctrl-f");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("c y b e r");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(gallery.read(cx).query.text, "cyber");
+            assert_eq!(gallery.read(cx).visible, vec![1]);
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(gallery.read(cx).focus.is_focused(window));
+            assert!(!gallery.read(cx).busy);
+        });
+
+        // Focus search again: first Escape clears text, second Escape returns focus to gallery
+        vcx.simulate_keystrokes("ctrl-f");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(gallery.read(cx).query.text.is_empty());
+            assert_eq!(gallery.read(cx).visible, vec![0, 1]);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(gallery.read(cx).focus.is_focused(window));
+        });
+
+        // Open New collection dialog while focus is NOT on gallery (e.g., simulating Scope menu):
+        // after Escape closes the dialog, focus must return to Gallery.focus so shortcuts work!
+        vcx.update(|window, cx| {
+            let search = gallery.read(cx).search_input.clone();
+            search.update(cx, |s, cx| s.focus(window, cx));
+            gallery.update(cx, |g, cx| {
+                g.open_new_collection_dialog(Some("1001".into()), window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        // Type collection name and confirm with Enter
+        vcx.simulate_keystrokes("C a l m enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let g = gallery.read(cx);
+            assert!(g.collections.in_collection("Calm", "1001"));
+            assert!(
+                g.focus.is_focused(window),
+                "focus must return to Gallery after closing collection dialog"
+            );
+        });
+
+        // Open Rename dialog and cancel via Escape -> focus still returns to Gallery.focus
+        vcx.update(|window, cx| {
+            gallery.update(cx, |g, cx| {
+                g.open_rename_collection_dialog("Calm".into(), window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                gallery.read(cx).focus.is_focused(window),
+                "focus must return to Gallery after cancelling dialog"
+            );
+        });
+
+        // Open a fresh Gallery instance against the same collections_path (simulated relaunch)
+        let (_window2, gallery2) = open_gallery(cx, items, Vec::new(), Some(0), env);
+        gallery2.read_with(cx, |g, _| {
+            assert!(g.collections.is_favourite("1001"));
+            assert!(g.collections.in_collection("Calm", "1001"));
         });
     }
 }

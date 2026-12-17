@@ -1,0 +1,209 @@
+use super::{WARN_FG, muted};
+use crate::Gallery;
+use gpui::{prelude::*, *};
+use gpui_component::{
+    WindowExt,
+    button::ButtonVariant,
+    dialog::DialogButtonProps,
+    input::{Input, InputState},
+    label::Label,
+    v_flex,
+};
+use std::{cell::RefCell, rc::Rc};
+
+impl Gallery {
+    pub(crate) fn open_new_collection_dialog(
+        &mut self,
+        initial_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
+        let error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let gallery = cx.entity().downgrade();
+
+        // Focus the gallery before opening so Root::open_dialog records Gallery.focus
+        // as previous_focus_handle and restores it cleanly when the dialog closes.
+        self.focus.focus(window);
+
+        let dialog_input = input.clone();
+        let dialog_error = error.clone();
+        let ok_input = input.clone();
+        let ok_error = error.clone();
+
+        window.open_dialog(cx, move |dialog, _, _| {
+            let err_msg = dialog_error.borrow().clone();
+            let gallery_ok = gallery.clone();
+            let ok_input = ok_input.clone();
+            let ok_error = ok_error.clone();
+            let initial_id = initial_id.clone();
+            dialog
+                .title("New collection")
+                .confirm()
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("Create")
+                        .cancel_text("Cancel"),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(muted(if initial_id.is_some() {
+                            "Create a named collection and add the selected wallpaper to it."
+                        } else {
+                            "Create a named collection to organize your wallpapers."
+                        }))
+                        .child(Input::new(&dialog_input))
+                        .when_some(err_msg, |s, msg| {
+                            s.child(Label::new(msg).text_xs().text_color(rgb(WARN_FG)))
+                        }),
+                )
+                .on_ok(move |_, window, cx| {
+                    let raw = ok_input.read(cx).value().to_string();
+                    let Some(gallery) = gallery_ok.upgrade() else {
+                        return true;
+                    };
+                    let result = gallery.update(cx, |this, cx| {
+                        this.create_collection(&raw, initial_id.as_deref(), cx)
+                    });
+                    match result {
+                        Ok(()) => {
+                            *ok_error.borrow_mut() = None;
+                            true
+                        }
+                        Err(msg) => {
+                            *ok_error.borrow_mut() = Some(msg);
+                            window.refresh();
+                            false
+                        }
+                    }
+                })
+        });
+
+        input.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    pub(crate) fn open_rename_collection_dialog(
+        &mut self,
+        old_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("Collection name");
+            state.set_value(old_name.clone(), window, cx);
+            state
+        });
+        let error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let gallery = cx.entity().downgrade();
+
+        self.focus.focus(window);
+
+        let dialog_input = input.clone();
+        let dialog_error = error.clone();
+        let ok_input = input.clone();
+        let ok_error = error.clone();
+
+        window.open_dialog(cx, move |dialog, _, _| {
+            let err_msg = dialog_error.borrow().clone();
+            let gallery_ok = gallery.clone();
+            let ok_input = ok_input.clone();
+            let ok_error = ok_error.clone();
+            let old_name = old_name.clone();
+            dialog
+                .title("Rename collection")
+                .confirm()
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("Rename")
+                        .cancel_text("Cancel"),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(muted(format!("Rename \"{old_name}\":")))
+                        .child(Input::new(&dialog_input))
+                        .when_some(err_msg, |s, msg| {
+                            s.child(Label::new(msg).text_xs().text_color(rgb(WARN_FG)))
+                        }),
+                )
+                .on_ok(move |_, window, cx| {
+                    let raw = ok_input.read(cx).value().to_string();
+                    let Some(gallery) = gallery_ok.upgrade() else {
+                        return true;
+                    };
+                    let result =
+                        gallery.update(cx, |this, cx| this.rename_collection(&old_name, &raw, cx));
+                    match result {
+                        Ok(()) => {
+                            *ok_error.borrow_mut() = None;
+                            true
+                        }
+                        Err(msg) => {
+                            *ok_error.borrow_mut() = Some(msg);
+                            window.refresh();
+                            false
+                        }
+                    }
+                })
+        });
+
+        input.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    pub(crate) fn open_delete_collection_dialog(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let gallery = cx.entity().downgrade();
+        self.focus.focus(window);
+        let dialog_error = error.clone();
+        let ok_error = error.clone();
+
+        window.open_dialog(cx, move |dialog, _, _| {
+            let err_msg = dialog_error.borrow().clone();
+            let gallery_ok = gallery.clone();
+            let ok_error = ok_error.clone();
+            let name = name.clone();
+            dialog
+                .title("Delete collection")
+                .confirm()
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("Delete")
+                        .ok_variant(ButtonVariant::Danger)
+                        .cancel_text("Cancel"),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(muted(format!(
+                            "Delete the collection \"{name}\"? Your wallpapers will stay installed."
+                        )))
+                        .when_some(err_msg, |s, msg| {
+                            s.child(Label::new(msg).text_xs().text_color(rgb(WARN_FG)))
+                        }),
+                )
+                .on_ok(move |_, window, cx| {
+                    let Some(gallery) = gallery_ok.upgrade() else {
+                        return true;
+                    };
+                    let result = gallery.update(cx, |this, cx| this.delete_collection(&name, cx));
+                    match result {
+                        Ok(()) => {
+                            *ok_error.borrow_mut() = None;
+                            true
+                        }
+                        Err(msg) => {
+                            *ok_error.borrow_mut() = Some(msg);
+                            window.refresh();
+                            false
+                        }
+                    }
+                })
+        });
+    }
+}

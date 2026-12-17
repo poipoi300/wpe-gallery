@@ -1,0 +1,507 @@
+use super::{EDGE, MUTED, friendly_kind, muted, section};
+use crate::{Gallery, media, preferences::ThumbnailSize, surface};
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Disableable, Icon, IconName, Selectable, Sizable, StyledExt,
+    button::{Button, ButtonVariants},
+    checkbox::Checkbox,
+    collapsible::Collapsible,
+    divider::Divider,
+    h_flex,
+    label::Label,
+    menu::{DropdownMenu, PopupMenuItem},
+    popover::Popover,
+    switch::Switch,
+    tag::Tag,
+    v_flex,
+};
+
+fn detail_row(name: &'static str, value: String) -> Div {
+    h_flex()
+        .justify_between()
+        .gap_2()
+        .child(muted(name))
+        .child(Label::new(value).text_sm())
+}
+
+impl Gallery {
+    fn output_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let output = self.outputs.get(self.output);
+        let gallery = cx.entity().downgrade();
+        let caption = output
+            .map(|o| o.label().to_owned())
+            .unwrap_or_else(|| "No connected outputs".into());
+        Button::new("output")
+            .small()
+            .label(caption)
+            .tooltip("Target display")
+            .icon(IconName::PanelBottom)
+            .dropdown_caret(self.outputs.len() > 1)
+            .disabled(output.is_none())
+            .dropdown_menu_with_anchor(Corner::TopRight, move |mut menu, _, cx| {
+                if let Some(gallery) = gallery.upgrade() {
+                    let state = gallery.read(cx);
+                    menu = menu.action_context(state.focus.clone());
+                    for (i, output) in state.outputs.iter().enumerate() {
+                        let gallery = gallery.downgrade();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!(
+                                "{}   ·   {}   ·   {} × {}",
+                                output.label(),
+                                output.name,
+                                output.width,
+                                output.height
+                            ))
+                            .checked(i == state.output)
+                            .on_click(move |_, window, cx| {
+                                _ = gallery.update(cx, |this, cx| {
+                                    this.output = i;
+                                    this.focus.focus(window);
+                                    cx.notify();
+                                });
+                            }),
+                        );
+                    }
+                }
+                menu
+            })
+    }
+
+    fn settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let focus = self.focus.clone();
+        Popover::new("gallery-settings")
+            .on_open_change(move |open, window, _| {
+                if !open {
+                    focus.focus(window);
+                }
+            })
+            .anchor(Corner::TopRight)
+            .trigger(
+                Button::new("settings-gear")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Settings)
+                    .tooltip("Gallery settings"),
+            )
+            .content(move |_, _, cx| {
+                let Some(view) = view.upgrade() else {
+                    return v_flex();
+                };
+                let gallery = view.read(cx);
+                let mut sizes = h_flex().gap_1();
+                for (size, label) in [
+                    (ThumbnailSize::Small, "Small"),
+                    (ThumbnailSize::Medium, "Medium"),
+                    (ThumbnailSize::Large, "Large"),
+                ] {
+                    let view = view.downgrade();
+                    sizes = sizes.child(
+                        Button::new(label)
+                            .small()
+                            .compact()
+                            .label(label)
+                            .selected(gallery.prefs.thumbnail_size == size)
+                            .when(gallery.prefs.thumbnail_size == size, |b| b.primary())
+                            .on_click(move |_, _, cx| {
+                                _ = view.update(cx, |this, cx| {
+                                    this.set_preference(|p| p.thumbnail_size = size);
+                                    this.scroll_selection = true;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                let light_view = view.downgrade();
+                let filter_view = view.downgrade();
+                let reload_view = view.downgrade();
+                v_flex()
+                    .w(px(232.))
+                    .p_3()
+                    .gap_3()
+                    .child(Label::new("Gallery settings").font_semibold())
+                    .child(v_flex().gap_1().child(muted("Thumbnail size")).child(sizes))
+                    .child(
+                        Switch::new("artwork-light")
+                            .small()
+                            .label("Artwork edge lighting")
+                            .checked(gallery.prefs.artwork_lighting)
+                            .on_click(move |enable, _, cx| {
+                                _ = light_view.update(cx, |this, cx| {
+                                    this.set_preference(|p| p.artwork_lighting = *enable);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(Divider::horizontal())
+                    .child(
+                        Switch::new("safe-filter")
+                            .small()
+                            .label("Safe only")
+                            .checked(gallery.safe_only)
+                            .on_click(move |enable, _, cx| {
+                                _ = filter_view.update(cx, |this, cx| {
+                                    this.safe_only = *enable;
+                                    this.scroll_selection = true;
+                                    this.rebuild_visible(cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        muted(format!(
+                            "{} of {} wallpapers shown",
+                            gallery.visible.len(),
+                            gallery.items.len()
+                        ))
+                        .text_xs(),
+                    )
+                    .child(
+                        Button::new("reload")
+                            .small()
+                            .label("Reload reviews")
+                            .icon(IconName::Redo2)
+                            .on_click(move |_, _, cx| {
+                                _ = reload_view.update(cx, |this, cx| this.refresh_safety(cx));
+                            }),
+                    )
+            })
+    }
+
+    fn review(&self, cx: &mut Context<Self>) -> AnyElement {
+        let status = &self.safety[self.selected];
+        if !status.allowed {
+            return v_flex()
+                .gap_1()
+                .child(Label::new(format!("{} · Apply unavailable", status.label)).font_medium())
+                .child(muted(status.reason.clone()))
+                .into_any_element();
+        }
+        let Some(review) = &status.review else {
+            return muted("Marked safe").into_any_element();
+        };
+        Collapsible::new()
+            .open(self.review_open)
+            .child(
+                Button::new("review")
+                    .ghost()
+                    .compact()
+                    .small()
+                    .icon(if self.review_open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .label("Review details")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.review_open = !this.review_open;
+                        cx.notify();
+                    })),
+            )
+            .content(
+                v_flex()
+                    .gap_1()
+                    .pt_2()
+                    .child(muted(format!("{} · {}", review.reviewer, review.reviewed)))
+                    .child(
+                        muted(if review.notes.trim().is_empty() {
+                            "No notes".to_owned()
+                        } else {
+                            review.notes.clone()
+                        })
+                        .text_sm(),
+                    )
+                    .child(section("SHA-256"))
+                    .child(
+                        muted(review.content_hash.clone())
+                            .font_family("monospace")
+                            .text_xs(),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn collections_section(&self, item_id: &str, cx: &mut Context<Self>) -> Div {
+        let mut block = v_flex().items_start().gap_2().child(section("COLLECTIONS"));
+        if self.collections_error.is_some() {
+            return block.child(
+                muted("Collections are unavailable until collections.json is fixed and refreshed.")
+                    .text_xs(),
+            );
+        }
+        if self.collections.collections.is_empty() {
+            block = block.child(muted("No collections yet.").text_xs());
+        } else {
+            let mut list = v_flex().w_full().gap_1p5();
+            for (name, members) in &self.collections.collections {
+                let checked = members.contains(item_id);
+                let coll_name = name.clone();
+                let id = item_id.to_owned();
+                list = list.child(
+                    Checkbox::new(SharedString::from(format!("coll-check-{name}")))
+                        .label(name.clone())
+                        .checked(checked)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_collection_membership(&coll_name, &id, cx);
+                            this.focus.focus(window);
+                        })),
+                );
+            }
+            block = block.child(list);
+        }
+        let initial_id = item_id.to_owned();
+        block.child(
+            Button::new("new-collection")
+                .small()
+                .icon(IconName::Plus)
+                .label("New collection…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_new_collection_dialog(Some(initial_id.clone()), window, cx);
+                })),
+        )
+    }
+
+    pub(super) fn details(&self, cx: &mut Context<Self>) -> Div {
+        let pane = v_flex()
+            .relative()
+            .h_full()
+            .w_full()
+            .min_w_0()
+            .bg(rgba(0x2426269c));
+        let tools = h_flex()
+            .justify_between()
+            .gap_2()
+            .px_5()
+            .h(px(52.))
+            .flex_shrink_0()
+            .child(self.output_menu(cx))
+            .child(self.settings(cx));
+        let Some(item) = self.selected_visible().map(|i| &self.items[i]) else {
+            return pane.child(tools).child(
+                v_flex()
+                    .p_5()
+                    .gap_2()
+                    .child(muted("Select a wallpaper to inspect it."))
+                    .when(!self.status.is_empty(), |s| {
+                        s.child(muted(self.status.clone()).text_xs())
+                    }),
+            );
+        };
+        let current = self.large.get(self.large_frame);
+        let image = current
+            .or_else(|| self.thumbnails.get(&self.selected)?.preview.as_ref())
+            .map(|f| f.image.clone());
+        let allowed = self.safety[self.selected].allowed;
+        let unsupported = item.unsupported.as_deref();
+        let applicable = allowed && unsupported.is_none();
+        let item_id = item.id.clone();
+        let collections_unavailable = self.collections_error.is_some();
+        let is_fav = !collections_unavailable && self.collections.is_favourite(&item_id);
+        let preview_height = image.as_ref().map_or(180., |image| {
+            let size = image.size(0);
+            ((self.sidebar_width - 40.) * size.height.0 as f32 / size.width.0.max(1) as f32)
+                .clamp(150., 300.)
+        });
+        let frame_width = (self.sidebar_width - 40.).max(1.);
+        let art = v_flex()
+            .relative()
+            .w_full()
+            .h(px(preview_height))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .map(|s| match image {
+                Some(image) => {
+                    let size = image.size(0);
+                    let ratio = size.width.0 as f32 / size.height.0.max(1) as f32;
+                    let width = frame_width.min(preview_height * ratio);
+                    let height = width / ratio;
+                    let pad_x = width * surface::SPILL_FRACTION;
+                    let pad_y = height * surface::SPILL_FRACTION;
+                    s.when(self.prefs.artwork_lighting, |s| {
+                        s.when_some(current, |s, frame| {
+                            s.child(
+                                img(frame.reflection.clone())
+                                    .absolute()
+                                    .left(px((frame_width - width) / 2. - pad_x))
+                                    .top(px((preview_height - height) / 2. - pad_y))
+                                    .w(px(width + 2. * pad_x))
+                                    .h(px(height + 2. * pad_y))
+                                    .object_fit(ObjectFit::Fill),
+                            )
+                        })
+                    })
+                    .child(
+                        img(image)
+                            .id(("selected", self.generation))
+                            .w(px(width))
+                            .h(px(height))
+                            .rounded(px(8.))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                }
+                None => s
+                    .bg(rgb(0x171919))
+                    .rounded(px(8.))
+                    .child(muted("Preview unavailable")),
+            });
+        let tags = h_flex().flex_wrap().gap_1p5().children(
+            item.tags
+                .iter()
+                .map(|t| Tag::secondary().outline().small().child(t.clone())),
+        );
+        let fav_id = item_id.clone();
+        let title_row = h_flex()
+            .items_start()
+            .justify_between()
+            .gap_2()
+            .child(
+                div().min_w_0().flex_1().child(
+                    Label::new(item.title.clone())
+                        .text_size(px(25.))
+                        .line_height(px(31.))
+                        .font_semibold(),
+                ),
+            )
+            .child(
+                Button::new("toggle-favourite")
+                    .small()
+                    .flex_shrink_0()
+                    .icon(Icon::new(IconName::Star).when(!is_fav, |i| i.text_color(rgb(MUTED))))
+                    .selected(is_fav)
+                    .when(is_fav, |b| b.primary())
+                    .disabled(collections_unavailable)
+                    .tooltip(if collections_unavailable {
+                        "Favourites unavailable (collections.json error)"
+                    } else if is_fav {
+                        "Remove from favourites (Ctrl+D)"
+                    } else {
+                        "Add to favourites (Ctrl+D)"
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_favourite_id(&fav_id, cx);
+                        this.focus.focus(window);
+                    })),
+            );
+
+        let fields = v_flex()
+            .gap_2()
+            .child(detail_row("Type", friendly_kind(&item.kind)))
+            .child(detail_row(
+                "Content rating",
+                item.meta.rating.label().to_owned(),
+            ))
+            .child(detail_row(
+                "Resolution",
+                media::format_resolution(item.resolution),
+            ))
+            .child(detail_row("Size", media::format_size(item.size)))
+            .child(detail_row(
+                "Updated",
+                item.updated
+                    .map(media::format_date)
+                    .unwrap_or_else(|| "Unknown".into()),
+            ))
+            .child(detail_row(
+                "Added",
+                item.added
+                    .map(media::format_date)
+                    .unwrap_or_else(|| "Unknown".into()),
+            ))
+            .child(detail_row("Workshop ID", item.id.clone()))
+            .child(detail_row(
+                "Properties",
+                item.properties
+                    .as_object()
+                    .map_or(0, |p| p.len())
+                    .to_string(),
+            ));
+        let body = v_flex()
+            .id("inspector-body")
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex_1()
+            .child(
+                v_flex().gap_4().px_5().pb_4().pt_4().child(art).child(
+                    v_flex()
+                        .gap_2()
+                        .child(title_row)
+                        .when(!item.tags.is_empty(), |s| s.child(tags)),
+                ),
+            )
+            .child(
+                v_flex()
+                    .px_5()
+                    .pb_5()
+                    .gap_4()
+                    .child(Divider::horizontal())
+                    .child(fields)
+                    .child(Divider::horizontal())
+                    .child(self.collections_section(&item_id, cx))
+                    .when(!item.description.trim().is_empty(), |s| {
+                        s.child(Divider::horizontal()).child(
+                            v_flex()
+                                .gap_1()
+                                .child(section("DESCRIPTION"))
+                                .child(muted(item.description.clone())),
+                        )
+                    })
+                    .child(Divider::horizontal())
+                    .child(
+                        v_flex()
+                            .items_start()
+                            .gap_1()
+                            .child(section("VERIFICATION"))
+                            .when(allowed, |s| {
+                                s.child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(IconName::CircleCheck)
+                                                .small()
+                                                .text_color(rgb(0xaacdb5)),
+                                        )
+                                        .child(Label::new("Verified safe")),
+                                )
+                            })
+                            .child(self.review(cx)),
+                    )
+                    .when_some(unsupported, |s, reason| {
+                        s.child(Divider::horizontal()).child(
+                            v_flex()
+                                .gap_1()
+                                .child(section("COMPATIBILITY"))
+                                .child(Label::new("Unsupported · Apply unavailable").font_medium())
+                                .child(muted(reason.to_owned())),
+                        )
+                    }),
+            );
+        let footer = v_flex()
+            .flex_shrink_0()
+            .px_5()
+            .py_4()
+            .gap_2()
+            .border_t_1()
+            .border_color(rgb(EDGE))
+            .when(!self.status.is_empty(), |s| {
+                s.child(muted(self.status.clone()))
+            })
+            .child(
+                Button::new("apply")
+                    .primary()
+                    .large()
+                    .w_full()
+                    .icon(IconName::Check)
+                    .label(if self.busy {
+                        "Applying…".to_owned()
+                    } else {
+                        self.outputs.get(self.output).map_or_else(
+                            || "Apply wallpaper".into(),
+                            |o| format!("Apply to {}", o.label()),
+                        )
+                    })
+                    .disabled(self.busy || !applicable || self.outputs.is_empty())
+                    .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
+            );
+        pane.child(tools).child(body).child(footer)
+    }
+}
