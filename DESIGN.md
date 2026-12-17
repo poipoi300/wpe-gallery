@@ -79,10 +79,29 @@ explicit display targeting, local-time and niri requirements, and shortcut scope
 
 On Linux, **Local projects…** opens from the gear or Ctrl+Shift+J. One dialog
 provides an explicitly labeled source path, local draft selection, and saved
-title and description fields. Copying the draft folder path hands assets off
-to external tools. Refresh from disk reloads edits made there. Save metadata,
-Validate files and Export copy are distinct actions. Validation and copy
-progress stay in the dialog, apart from the installed gallery's safety status.
+title and description fields. Create web project starts from a template.
+Copy folder path and Open folder sit together above the draft details. Open
+folder and Open file hand the draft to the configured external tool. Refresh
+from disk reloads edits made there. Save metadata, Validate files and Export
+copy are distinct actions. Validation and copy progress stay in the dialog,
+apart from the installed gallery's safety status.
+
+The draft's Files section lists each file as a selectable row with its path,
+type and size. Main, Preview and Not referenced tags follow on the same row.
+A separate labeled path field feeds Add file and Replace selected. Actions that
+cannot apply are disabled: Remove for the main file and Set as preview for
+non-images. Remove asks for confirmation in place. The button names the file,
+a Keep file button appears beside it, and the status line warns that the
+deletion is permanent. Escape cancels a pending removal. Not referenced is a
+tag in the file's row and a normal-colored status note, not an error.
+Missing references and launch failures use the warning color. A failed
+launch can add the end of the tool's error output as a muted second line.
+The editor command lives in a collapsed section at the bottom of the dialog.
+It shows the saved command and opens to a field with Save command and Use
+default. Enter in the path field adds the file, and Enter in the command field
+saves it. After a file action (add, replace, set preview, remove or Keep
+file), focus returns to the path field, because the button just used is often
+disabled afterwards.
 
 The inspector fits the entire selected preview in an aspect-aware frame. A favourite toggle sits beside the title. It lists tags, type, content rating, resolution, file size, updated and added dates, Workshop ID, property count, collection memberships (with a “New collection…” dialog), description, verification status and compatibility notes (including unsupported wallpaper types and detected renderer CEF link-order warnings for web wallpapers). Review details expand to show the reviewer, date, notes and hash. The body scrolls independently above the pinned Apply button. Scene properties
 sit below metadata and collections. Each control has a visible default, and

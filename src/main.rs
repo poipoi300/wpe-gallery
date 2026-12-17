@@ -41,6 +41,8 @@ struct GalleryEnv {
     properties_path: PathBuf,
     playback_path: PathBuf,
     assignments_path: PathBuf,
+    /// Local project store folder; `None` uses the user's data folder.
+    projects_root: Option<PathBuf>,
     scanner: Arc<ScanFn>,
     verifier: Arc<VerifyFn>,
     renderer_probe: Arc<RendererProbeFn>,
@@ -57,6 +59,7 @@ impl GalleryEnv {
             properties_path: properties::path(),
             playback_path: renderer::playback::Settings::path(),
             assignments_path: library::config_path(),
+            projects_root: None,
             scanner: Arc::new(library::scan_with_cancel),
             verifier: Arc::new(verify_all),
             renderer_probe: Arc::new(renderer::compat::diagnose_default),
@@ -1556,6 +1559,7 @@ mod tests {
             properties_path: dir.join("properties.json"),
             playback_path: dir.join("playback.json"),
             assignments_path: dir.join("assignments.json"),
+            projects_root: Some(dir.join("data")),
             scanner: Arc::new(|_| (Vec::new(), Vec::new())),
             // Never touch host whitelist.json, Steam libraries, or ~/.cache/wpe-gallery/hashes.v1.
             verifier: Arc::new(|items, sender| {

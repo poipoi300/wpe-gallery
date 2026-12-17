@@ -1,0 +1,113 @@
+{
+  "about": "Keyboard plan for the Local projects dialog. GPUI replays it offline (src/ui/projects/tests.rs, keyboard_plan_for_the_gui_check), and tests/gui_local_projects.py types it into an isolated headless Sway. Keys use GPUI keystroke names; {fixtures} is the scratch fixture folder. settle is the GUI script's pause after a step, in seconds.",
+  "steps": [
+    {
+      "note": "Open Local projects; the path field takes focus",
+      "keys": "ctrl-shift-j",
+      "settle": 2.0
+    },
+    {
+      "note": "Create web project",
+      "keys": "tab enter",
+      "settle": 1.5
+    },
+    {
+      "note": "Open folder, just before Title",
+      "keys": "shift-tab enter",
+      "settle": 3.0
+    },
+    {
+      "note": "Select index.html",
+      "keys": "tab tab tab enter",
+      "settle": 0.5
+    },
+    {
+      "note": "Open file",
+      "keys": "tab enter",
+      "settle": 3.0
+    },
+    {
+      "note": "Type a file to add",
+      "keys": "tab",
+      "text": "{fixtures}/cover.png",
+      "settle": 0.3
+    },
+    {
+      "note": "Add file; focus returns to the path field",
+      "keys": "tab enter",
+      "settle": 1.5
+    },
+    {
+      "note": "Set as preview; focus returns to the path field",
+      "keys": "shift-tab shift-tab enter",
+      "settle": 1.5
+    },
+    {
+      "note": "Validate files: the path field has focus, then Add and Replace are disabled",
+      "keys": "tab tab enter",
+      "settle": 1.5
+    },
+    {
+      "note": "Export copy",
+      "keys": "tab enter",
+      "settle": 1.5
+    },
+    {
+      "note": "Type a second file",
+      "keys": "shift-tab shift-tab shift-tab",
+      "text": "{fixtures}/notes.txt",
+      "settle": 0.3
+    },
+    {
+      "note": "Enter in the path field adds it",
+      "keys": "enter",
+      "settle": 1.5
+    },
+    {
+      "note": "Remove asks first",
+      "keys": "shift-tab enter",
+      "settle": 0.5
+    },
+    {
+      "note": "Escape keeps the file and returns to the path field",
+      "keys": "escape",
+      "settle": 0.5
+    },
+    {
+      "note": "Remove asks again",
+      "keys": "shift-tab enter",
+      "settle": 0.5
+    },
+    {
+      "note": "Remove confirmed; focus returns to the path field",
+      "keys": "enter",
+      "settle": 1.5
+    },
+    {
+      "note": "Open the editor setting from the path field; its field takes focus",
+      "keys": "tab enter",
+      "settle": 0.5
+    },
+    {
+      "note": "Replace the command with a missing program",
+      "keys": "ctrl-a",
+      "text": "/nonexistent/wpe-test-editor",
+      "settle": 0.3
+    },
+    {
+      "note": "Enter in the command field saves it",
+      "keys": "enter",
+      "settle": 0.5
+    },
+    {
+      "note": "Open folder with the missing program; the status line reports it",
+      "keys": "tab tab tab tab tab tab tab tab tab tab tab enter",
+      "settle": 3.0
+    },
+    {
+      "note": "Close the dialog",
+      "keys": "escape",
+      "settle": 1.0
+    }
+  ]
+}

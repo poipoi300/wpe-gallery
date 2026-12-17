@@ -60,23 +60,74 @@ leave the source intact, and detach its Workshop ID and URL. Drafts live in
 `$XDG_DATA_HOME/wpe-gallery/projects` (normally
 `~/.local/share/wpe-gallery/projects`).
 
-Use **Save metadata** to keep title and description changes. **Copy folder
-path** gives you the managed copy to open in your own tools. After editing the
-files there, choose **Refresh from disk**. **Validate files** checks the
-manifest, the main file and optional preview it names, and the folder
-structure. **Export copy** repeats those checks and creates a separate folder in
-`$XDG_DATA_HOME/wpe-gallery/exports`. Links and special files are rejected.
-Folders can contain up to 20,000 entries and 8 GiB of assets. The separate
-manifest limit is 4 MiB. Keeping the folder operations anchored and committing
-copies without overwriting existing folders uses Linux directory descriptors
-and `renameat2`.
+**Create web project** starts a draft from a minimal template: an
+`index.html` with inline styles and a content security policy that blocks
+network requests, plus a `project.json` that names it. It validates and
+exports as is, so edit the page in your own tools and refresh.
+
+Use **Save metadata** to keep title and description changes. **Open folder**
+opens the draft's managed folder in your external editor, and **Copy folder
+path** copies its location. After editing the files there, choose **Refresh
+from disk**.
+
+**Files** lists every file in the selected draft with its type and size. Tags
+mark the main file, the preview, and files that may not be referenced. Select
+a file to **Open file** in the external editor, **Set as preview** (PNG, JPEG,
+WebP or GIF), or **Remove** it. Remove asks for confirmation, then permanently
+deletes the file from the draft folder (Escape cancels). The main file cannot be removed, and removing the preview
+also clears the preview from `project.json`. Enter a full path under **File to
+add or replace with** to **Add file** (copied into the draft's top folder
+under its own name) or **Replace selected** (the new file must have the same
+extension). Copies leave the source intact. A file that changed on disk since
+the list was read is refused until you refresh. Links, special files and
+non-portable names, such as an editor's lock link, are listed as problems
+under the files. They block validation and export until you remove them in
+your own tools.
+
+**Validate files** checks the manifest, the main file and optional preview it
+names, and the folder structure. It then reports files that may be
+unreferenced. For image and video drafts, that is every file other than the
+main file and preview. For web drafts, a file counts as used if its name, or
+its percent-encoded name, appears in an HTML, CSS, JavaScript or JSON file of
+the draft other than `project.json`. If those text files exceed 4 MiB each or
+64 MiB together, the check is skipped. Scenes keep references inside packages and use texture names
+without extensions, so they are not judged. Unreferenced files are a hint
+only: they are still exported. **Export copy** repeats the checks and creates
+a separate folder in `$XDG_DATA_HOME/wpe-gallery/exports`. Links and special
+files are rejected. Folders can contain up to 20,000 entries and 8 GiB of
+assets. The separate manifest limit is 4 MiB. Folder operations stay anchored
+to Linux directory descriptors. Copies are committed with `renameat2`, so they
+never overwrite an existing folder or file.
+
+### External editor
+
+Open folder and Open file run the command saved under **Editor command** at
+the bottom of the dialog. The command is also the `editor_command` setting in
+`preferences.json` and defaults to `xdg-open`, which uses your desktop's
+default application for each file type (a file manager for folders). The
+command runs directly, never through a shell. Spaces separate arguments, and
+single quotes, double quotes and backslashes group them as in a POSIX shell.
+`$HOME`, `~` and wildcards stay as written. The folder or file is always added
+as the last argument, so standalone desktop-entry codes such as `%f` are
+refused. Use a
+program name found on `PATH` or a full path, for example `code --new-window`
+or `'/opt/My Editor/editor' --reuse-window`. The tool starts from `/` in its
+own process group. If it cannot be started, or exits with an error within two
+seconds, the dialog shows the reason and the end of its error output. Its
+error output goes to an unlinked temporary file rather than a pipe, so a tool
+that outlives the gallery is not affected when the gallery exits. The file
+lives in `$TMPDIR` until the tool exits, so a tool that runs for a long time
+and keeps writing errors keeps growing it.
+xdg-open's exit codes are translated (status 3, for example, means no
+application handles that file type). A tool that keeps running is left alone.
 
 Validation is structural. Draft assets are copied as files and never previewed
 or run by the gallery. Image drafts contain a local manifest and the source
 image. Wallpaper Engine's image authoring uses scene projects. Packed scenes
 can be copied, but editable scene source depends on the original project.
-Scene and web authoring, editor launch and compatibility, and Workshop publishing remain
-tracked in [issue #7](https://github.com/poipoi300/wpe-gallery/issues/7).
+Scene authoring (an external or built-in editor is still to be decided),
+verified editor compatibility, and Workshop publishing remain tracked in
+[issue #7](https://github.com/poipoi300/wpe-gallery/issues/7).
 See [Wallpaper Engine's scene editor](https://docs.wallpaperengine.io/en/scene/overview.html)
 and its [guide to editing packed scenes](https://help.wallpaperengine.io/en/functionality/editingwallpapers.html).
 
