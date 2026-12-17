@@ -88,16 +88,52 @@ try:
     time.sleep(1)
     subprocess.run(["swaymsg", f'[app_id="{app_id}"]', "focus"], env=env, check=True, stdout=subprocess.DEVNULL)
     capture("00-start.png")
+    # Steps that change files run in the background, and the next keys would
+    # land while the dialog is busy (an fsync can take seconds under disk
+    # load). Wait for each step's visible outcome before its settle pause.
+    projects = data / "wpe-gallery/projects"
+    def draft_files():
+        found = list(projects.glob("project-*")) if projects.is_dir() else []
+        return {p.name for p in found[0].iterdir()} if len(found) == 1 else set()
+    def manifest():
+        return json.loads(next(projects.glob("project-*/project.json")).read_text())
+    def launches():
+        return opened.read_text().count("\n") if opened.exists() else 0
+    def log_text():
+        log.flush()
+        return (artifact / "app.log").read_text()
+    def preferences():
+        path = config / "wpe-gallery/preferences.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+    outcomes = {
+        "Create web project": lambda: {"index.html", "project.json"} <= draft_files(),
+        "Open folder, just before Title": lambda: launches() == 1,
+        "Open file": lambda: launches() == 2,
+        "Add file;": lambda: "cover.png" in draft_files(),
+        "Set as preview;": lambda: manifest().get("preview") == "cover.png",
+        "Export copy": lambda: (data / "wpe-gallery/exports").is_dir() and any((data / "wpe-gallery/exports").iterdir()),
+        "Enter in the path field adds it": lambda: "notes.txt" in draft_files(),
+        "Remove confirmed;": lambda: "notes.txt" not in draft_files(),
+        "Enter in the command field saves it": lambda: preferences().get("editor_command") == "/nonexistent/wpe-test-editor",
+        "Open folder with the missing program;": lambda: "was not found" in log_text(),
+    }
+    for prefix in outcomes:
+        assert sum(step["note"].startswith(prefix) for step in plan["steps"]) == 1, prefix
     for number, step in enumerate(plan["steps"], 1):
         for key in step.get("keys", "").split():
             send("key " + key)
         if "text" in step:
             send("type " + step["text"].replace("{fixtures}", str(fixtures)))
+        done = next((check for prefix, check in outcomes.items() if step["note"].startswith(prefix)), None)
+        deadline = time.monotonic() + 30
+        while done and not done():
+            assert app.poll() is None, "The gallery exited"
+            assert time.monotonic() < deadline, f"Step {number} had no effect: {step['note']}"
+            time.sleep(.1)
         time.sleep(step.get("settle", 0.5))
         capture(f"{number:02}-{step['note'].split(';')[0].split(',')[0].lower().replace(' ', '-')}.png")
 
     # The same outcome keyboard_plan_for_the_gui_check asserts offline.
-    projects = data / "wpe-gallery/projects"
     drafts = [p for p in projects.iterdir() if p.name.startswith("project-")]
     assert len(drafts) == 1, drafts
     draft = drafts[0]

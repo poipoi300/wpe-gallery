@@ -438,7 +438,10 @@ settings.
   Sway session through a virtual keyboard (`tests/wayland/keyboard-device.c`).
   It uses a stub `xdg-open` on `PATH`, scratch XDG folders and no D-Bus
   session, and checks the same on-disk results plus the logged launch failure.
-  It needs a compositor and does not run in `cargo test`.
+  It needs a compositor and does not run in `cargo test`. Each step that
+  changes files waits for its result on disk before the next keys: with fixed
+  pauses alone, an fsync slowed by other disk writes let keys land while the
+  dialog was busy, and the run failed.
 
 ## Issue #8 renderer compatibility
 
