@@ -63,6 +63,12 @@ The right-hand inspector contains the display menu and settings gear. Drag its d
 
 Wallpaper playback uses a dialog with labeled fields, plain-language control states and a separate Save action. Its text states when settings take effect and identifies options unavailable with the installed renderer. The playable-content gate remains at Apply.
 
+Playlists and schedules opens from the gear. Its dialog has Playlists, Schedules
+and Application rules tabs, a persistent shortcut profile picker, and separate
+Save and Start controls. Ordered entries have named move and remove buttons.
+The inspector footer exposes Stop while automation runs. The dialog gives
+explicit display targeting, local-time and niri requirements, and shortcut scope.
+
 The inspector fits the entire selected preview in an aspect-aware frame. A favourite toggle sits beside the title. It lists tags, type, content rating, resolution, file size, updated and added dates, Workshop ID, property count, collection memberships (with a “New collection…” dialog), description, verification status and compatibility notes (including unsupported wallpaper types and detected renderer CEF link-order warnings for web wallpapers). Review details expand to show the reviewer, date, notes and hash. The body scrolls independently above the pinned Apply button. Scene properties
 sit below metadata and collections. Each control has a visible default, and
 edited rows offer Reset. Save properties preserves choices for the wallpaper.

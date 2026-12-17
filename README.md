@@ -18,6 +18,7 @@ Wallpaper Engine (app 431960), its assets, and downloaded Workshop items.
 - Wayland outputs with display identities (make, model, serial) and native resolutions, with niri JSON fallback.
 - Persistent independent output assignments; one renderer process for all outputs.
 - Atomic configuration writes; seamless renderer swap through a systemd reload.
+- Saved playlists, synchronized rotation, daily profile schedules and niri application rules.
 
 The library opens directly on the grid with a browsing bar for search, scope (All wallpapers, Favourites and named collections), Filters, Sort, Refresh and diagnostics when skipped folders, collections errors, or renderer compatibility warnings occur. Drag the divider to resize the inspector.
 Its display menu sets the Apply target. The pearl outline marks the wallpaper
@@ -28,8 +29,7 @@ reloads. Gallery appearance, sidebar width and sort order are saved in
 `~/.config/wpe-gallery/preferences.json` on Linux). Favourites and named collections are saved in
 `$XDG_CONFIG_HOME/wpe-gallery/collections.json` (retaining IDs of temporarily uninstalled items and never overwriting an unreadable file).
 
-The gallery is deliberately local-only in v0.2: no Workshop
-subscription management or playlists.
+The gallery is local-only. Workshop subscriptions are managed in Steam.
 See the [issue tracker](https://github.com/poipoi300/wpe-gallery/issues).
 
 ## Wallpaper properties
@@ -186,6 +186,42 @@ launcher waits for one to return. These display modes and Apply use Linux Waylan
 The launcher checks assignment overrides against each project's declarations
 before starting the shared renderer. See [Wallpaper properties](#wallpaper-properties).
 Inspect `journalctl --user -u linux-wallpaperengine.service` for renderer failures.
+
+### Playlists and schedules
+
+Open **Playlists and schedules…** from the gear or press **Ctrl+Shift+L**.
+Select a wallpaper in the gallery, then use **Add selected wallpaper** in the
+playlist. Move entries into order or choose **Shuffle**. Each shuffle cycle
+uses every eligible entry once and avoids repeating a wallpaper at the cycle
+boundary when another entry is available. Rotation uses saved scene properties.
+
+Choose an interval (10 seconds to 24 hours) and the display target.
+**Selected display** captures the selected independent display at Start.
+**Synchronized** captures all connected independent displays or the members of
+the current Clone or Span group. One verified Apply updates the captured set.
+Restart automation to capture a changed set of independent displays. For Clone
+or Span, reconnect the missing member or apply the intended layout first.
+
+Schedule saved display profiles at local times using **Schedules**. At Start
+the most recent daily entry applies, including entries from the previous day,
+unless an application rule is active.
+After each scheduled profile applies, a selected playlist waits its full
+interval before rotating again. In **Application rules**, an exact niri app ID
+holds its profile while the application is focused. When focus leaves, the
+latest scheduled profile applies or the playlist rotates to its next entry.
+If neither is configured, the last applied profile stays. Other compositors
+skip application rules. You can find an app ID with `niri msg windows`.
+
+**Save settings** writes `playlists.json` alongside `assignments.json`. Saving
+changes stops the current session. **Start automation** opts in until you stop
+it, Apply or Restore manually, close the gallery, or encounter a failed Apply.
+Stop cancels queued and staged transitions. A transition already committing can
+finish. Playlists skip uninstalled, unsupported and unverified entries. Enable
+automation again after fixing any reported error.
+
+With gallery focus, **Ctrl+Shift+N** advances the running playlist unless a
+matching app is holding a profile. **Ctrl+Shift+O** manually restores the chosen
+shortcut profile and stops automation.
 
 ### Wallpaper playback
 

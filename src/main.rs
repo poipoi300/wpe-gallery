@@ -1,4 +1,5 @@
 use wpe_gallery::{backend, browse, collections, library, media, properties, renderer, safety};
+mod gallery_automation;
 mod grid;
 mod preferences;
 mod preview;
@@ -65,7 +66,7 @@ struct Gallery {
     skipped: Vec<library::Skipped>,
     outputs: Vec<backend::Output>,
     output: Option<backend::OutputKey>,
-    display_mode: Option<library::GroupMode>,
+    display_mode_draft: Option<Option<library::GroupMode>>,
     assignments: library::Config,
     property_editor: ui::PropertyEditor,
     prefs: Preferences,
@@ -75,6 +76,7 @@ struct Gallery {
     selected: usize,
     status: String,
     busy: bool,
+    automation: gallery_automation::Automation,
     pool: preview::Pool,
     thumbnails: HashMap<usize, Thumbnail>,
     // In-flight thumbnail decodes. Dropping a task cancels its queued decode.
@@ -155,7 +157,10 @@ actions!(
         ToggleFavourite,
         RefreshLibrary,
         TogglePreviewMotion,
-        OpenPlaybackSettings
+        OpenPlaybackSettings,
+        OpenAutomation,
+        NextPlaylistWallpaper,
+        RestoreShortcutProfile
     ]
 );
 /// Check every item against the whitelist on a few background threads,
@@ -278,7 +283,7 @@ impl Gallery {
             output: outputs.first().map(backend::Output::key),
             outputs,
             selected,
-            display_mode: assignments.group.as_ref().map(|group| group.mode),
+            display_mode_draft: None,
             assignments,
             property_editor,
             sidebar_width: prefs.sidebar_width,
@@ -286,6 +291,7 @@ impl Gallery {
             env,
             status: String::new(),
             busy: false,
+            automation: gallery_automation::Automation::default(),
             pool: preview::Pool::new(),
             thumbnails: HashMap::new(),
             thumbnail_tasks: HashMap::new(),
@@ -401,6 +407,11 @@ impl Gallery {
         let output = self.selected_output()?;
         let assignment = self.assignments.active_assignment(output, &self.outputs)?;
         Some((output.label(), &assignment.wallpaper_id))
+    }
+
+    fn display_mode(&self) -> Option<library::GroupMode> {
+        self.display_mode_draft
+            .unwrap_or_else(|| self.assignments.group.as_ref().map(|group| group.mode))
     }
 
     fn selected_output(&self) -> Option<&backend::Output> {
@@ -1158,7 +1169,7 @@ impl Gallery {
         }
     }
     fn apply(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.manual_change_busy() {
             return;
         }
         let Some(selected) = self.selected_visible() else {
@@ -1169,7 +1180,7 @@ impl Gallery {
             cx.notify();
             return;
         };
-        if self.display_mode.is_some() && self.outputs.len() < 2 {
+        if self.display_mode().is_some() && self.outputs.len() < 2 {
             self.status = "Connect at least two displays to clone or span.".into();
             cx.notify();
             return;
@@ -1195,7 +1206,7 @@ impl Gallery {
                 return;
             }
         };
-        let group = self.display_mode.map(|mode| (mode, self.outputs.clone()));
+        let group = self.display_mode().map(|mode| (mode, self.outputs.clone()));
         let wallpaper = id.clone();
         self.run_display_change(
             move || backend::Platform.apply(&output, group, &wallpaper, &values),
@@ -1219,7 +1230,14 @@ impl Gallery {
         edited: Option<(String, bool)>,
         cx: &mut Context<Self>,
     ) {
-        if self.busy {
+        if self.manual_change_busy() {
+            return;
+        }
+        self.stop_automation(cx);
+        if self.automation.in_flight {
+            self.automation.pending_manual = Some((Box::new(apply), edited));
+            self.status = "Stopping automation before manual Apply…".into();
+            cx.notify();
             return;
         }
         self.busy = true;
@@ -1229,13 +1247,7 @@ impl Gallery {
         // gallery's status is only a hint and never authorizes Apply.
         let job = cx.background_executor().spawn(async move {
             apply()
-                .map(|outputs| {
-                    outputs
-                        .iter()
-                        .map(backend::Output::label)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
+                .map(|outputs| gallery_automation::display_names(&outputs))
                 .map_err(|e| format!("{e:#}"))
         });
         cx.spawn(async move |this, cx| {
@@ -1244,7 +1256,7 @@ impl Gallery {
                 this.busy = false;
                 this.assignments = Self::read_assignments_at(&this.env.assignments_path);
                 if result.is_ok() {
-                    this.display_mode = this.assignments.group.as_ref().map(|group| group.mode);
+                    this.display_mode_draft = None;
                 } else if let Some((id, _)) = &edited {
                     this.recheck_by_id(id, cx);
                 }
@@ -1322,6 +1334,9 @@ fn bind_gallery_keys(cx: &mut App) {
         KeyBinding::new("ctrl-r", RefreshLibrary, gallery_keys),
         KeyBinding::new("ctrl-shift-m", TogglePreviewMotion, gallery_keys),
         KeyBinding::new("ctrl-shift-p", OpenPlaybackSettings, gallery_keys),
+        KeyBinding::new("ctrl-shift-l", OpenAutomation, gallery_keys),
+        KeyBinding::new("ctrl-shift-n", NextPlaylistWallpaper, gallery_keys),
+        KeyBinding::new("ctrl-shift-o", RestoreShortcutProfile, gallery_keys),
         KeyBinding::new("enter", Apply, gallery_keys),
         KeyBinding::new("right", Next, gallery_keys),
         KeyBinding::new("left", Previous, gallery_keys),
@@ -1509,7 +1524,7 @@ mod tests {
         }
     }
 
-    fn test_env(dir: &std::path::Path) -> GalleryEnv {
+    pub(super) fn test_env(dir: &std::path::Path) -> GalleryEnv {
         GalleryEnv {
             collections_path: dir.join("collections.json"),
             preferences_path: dir.join("preferences.json"),
@@ -1538,7 +1553,7 @@ mod tests {
         }
     }
 
-    fn open_gallery(
+    pub(super) fn open_gallery(
         cx: &mut TestAppContext,
         items: Vec<library::Wallpaper>,
         skipped: Vec<library::Skipped>,

@@ -214,3 +214,23 @@ settings.
   behavior were not part of the parser-only run. Offline Rust cases cover the
   original defaults, prior-version renderer help, invalid settings, a failed
   capability probe and bounded help output.
+
+
+## Issue #4 playlists and schedules
+
+- Fake clocks and seeded shuffle cover ordered and randomized cycles, configured
+  intervals, a schedule due during an app rule, release into rotation, and a
+  repeated local hour. A temporary socket supplies synthetic niri app IDs and
+  distinguishes unavailable IPC from an unfocused desktop.
+- Temporary assignment files and stub execution verify exact display endpoints,
+  synchronized and selected targets, preservation of unrelated groups, Span
+  membership and a queued manual override. The renderer request test revokes
+  an automatic request before worker cleanup, with the original assignment
+  preserved. The current renderer also accepts the existing manual request
+  format.
+- Private headless Sway with Mesa Radeon at 1280×800 used synthetic installed
+  wallpapers and profiles. The gallery opened the dialog from the gear and with
+  Ctrl+Shift+L. Creating a playlist, adding two entries, changing their order,
+  and saving a 60-second synchronized shuffle produced the expected settings.
+  All three tabs were visually checked. No live audio, library, account or
+  wallpaper service was used.
