@@ -131,6 +131,7 @@ Diagnostics:
 wpe-gallery --scan                    # JSON library, metadata, warnings, outputs
 wpe-gallery --select 1234567890       # initially select an installed Workshop ID
 wpe-gallery --diagnose-renderer       # read-only ELF linkage check for CEF web startup (#9)
+wpe-gallery --audio-status            # JSON live audio state of the running wallpaper (Linux)
 WPE_GALLERY_LOG=info wpe-gallery      # GPUI/renderer log (default: warn) on stderr
 ```
 
@@ -316,7 +317,7 @@ verified launcher reads them on the next Apply or renderer start.
 | Fullscreen apps | `--no-fullscreen-pause` keeps playback running. The default pauses for active fullscreen apps when the compositor supports fullscreen detection and excludes the gallery. A pause stops the renderer on all displays. |
 | Ignore fullscreen apps | One `--fullscreen-pause-ignore-appid` per entry, up to 16. The renderer ignores a fullscreen window whose app ID contains an entry, ignoring case. Entries are 2–64 ASCII characters without spaces or commas and cannot start with `-`. The gallery is always ignored. Unused while fullscreen apps keep playing. |
 | Scene and video volume | Zero uses `--silent`. A nonzero percent maps to the renderer's `--volume` scale. Renderer automute still applies, and audio from the old and new renderer can overlap during a swap. Web wallpaper volume is outside this control. Video mute needs a renderer with the [video mute fix](https://github.com/Almamu/linux-wallpaperengine/commit/ab76bc0264bbce961bc208d74b0921d319a80782). |
-| Other apps’ sound | `--noautomute` keeps wallpaper sound while other apps play audio. By default the renderer mutes the wallpaper while another app has an unmuted audio stream, including a paused one ([renderer source](https://github.com/Almamu/linux-wallpaperengine/blob/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe/src/WallpaperEngine/Audio/Drivers/Detectors/PulseAudioPlayingDetector.cpp#L29-L32)). Applies only with a volume above 0. |
+| Other apps’ sound | `--noautomute` keeps wallpaper sound while other apps play audio. By default the renderer mutes the wallpaper while another app has an audio stream above 0% volume, including a paused or muted one ([renderer source](https://github.com/Almamu/linux-wallpaperengine/blob/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe/src/WallpaperEngine/Audio/Drivers/Detectors/PulseAudioPlayingDetector.cpp#L29-L32)). Applies only with a volume above 0. |
 | Audio processing | `--no-audio-processing` turns off reactions to system playback. When enabled, compatible wallpapers use the renderer's automatic audio source. The inspector shows when the wallpaper declares audio processing support. |
 
 For a wallpaper that declares audio processing, the inspector's **Wallpaper
@@ -334,7 +335,23 @@ flags without invoking the renderer.
 
 The installed renderer has no control channel for live pause, resume or stop,
 and no battery, focus-loss or audio source options, so the gallery does not
-offer them. Live audio diagnostics are not available yet.
+offer them.
+
+**Check live audio…** in the playback dialog reports what the running
+wallpaper's sound is doing now. It lists each renderer, or both while one
+replaces the other, with each audio output, its device, system volume and
+mute, and whether it is playing sound now. It also lists the source that
+audio processing records, and the volume, automute and audio processing
+settings the renderer started with.
+For a silent wallpaper it gives the first cause it finds: muted in the
+system mixer, started muted, system volume 0, a paused stream, or another app's
+stream under the renderer's automute rule. A fullscreen window can also mute
+the renderer, which the audio server cannot show. The check reads `pactl` and
+samples each renderer stream for half a second with `parec`, from the
+PulseAudio command-line tools, which also work with PipeWire. It never changes
+routing or volume. If the wallpaper isn't running, the tools are missing, or
+no audio server answers, it says which. `wpe-gallery --audio-status` prints
+the same report as JSON.
 
 ### Web wallpaper CEF startup note
 
