@@ -5,8 +5,10 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 const RELOAD_POLL: Duration = Duration::from_millis(25);
 /// How long an idle supervisor has to acknowledge a reload before we conclude it did not receive it.
@@ -145,6 +147,7 @@ fn wait_for_supervisor<R, A>(
     restart_handoff: Duration,
     mut read: R,
     mut alive: A,
+    cancelled: impl Fn() -> bool,
 ) -> std::result::Result<SupervisorStatus, String>
 where
     R: FnMut() -> Option<SupervisorStatus>,
@@ -192,6 +195,9 @@ where
                 supervisor_busy = true;
                 ack_deadline = (Instant::now() + ack_timeout).min(busy_ack_deadline);
             }
+        }
+        if cancelled() {
+            return Err("Automatic Apply stopped.".into());
         }
         if !alive(watched) {
             if let Some(status) = read() {
@@ -260,6 +266,7 @@ fn apply_with<R, A, B, W, C, F>(
     config_path: &Path,
     prepare: impl FnOnce(&mut Config) -> Result<Vec<Output>>,
     request_id: &str,
+    automatic: Option<&AutomaticApply>,
     mut read_before: B,
     mut write_request: W,
     mut clear_request: C,
@@ -268,7 +275,7 @@ fn apply_with<R, A, B, W, C, F>(
     alive: A,
     ack_timeout: Duration,
     restart_handoff: Duration,
-) -> Result<Vec<Output>>
+) -> Result<Applied>
 where
     B: FnMut() -> Option<SupervisorStatus>,
     W: FnMut(&str, ExpectedApply) -> Result<()>,
@@ -281,6 +288,13 @@ where
     let before = read_before();
     let committed = library::read_config(config_path)?;
     let original_revision = renderer::config_revision(committed.as_ref())?;
+    if let Some(automatic) = automatic {
+        automatic.check()?;
+        anyhow::ensure!(
+            original_revision == automatic.revision,
+            "Display assignments changed outside this automation session."
+        );
+    }
     let mut assignments = committed.unwrap_or_default();
     if original_revision.is_none()
         && let Some(status) = &before
@@ -291,6 +305,9 @@ where
         assignments = status.presented.clone();
     }
     let targets = prepare(&mut assignments)?;
+    if let Some(automatic) = automatic {
+        automatic.check()?;
+    }
     write_request(
         request_id,
         ExpectedApply {
@@ -310,6 +327,7 @@ where
             restart_handoff,
             read_status,
             alive,
+            || automatic.is_some_and(AutomaticApply::cancelled),
         )
     });
     {
@@ -328,7 +346,10 @@ where
                     .context("Missing requested assignment")?;
                 verify_target_presented(&status, output, wanted)?;
             }
-            Ok(targets)
+            Ok(Applied {
+                outputs: targets,
+                revision: renderer::config_revision(Some(&assignments))?,
+            })
         }
         Err(message) => anyhow::bail!("{message}"),
     }
@@ -357,6 +378,155 @@ fn assign_properties(
     Ok(targets)
 }
 
+pub type AssignmentRevision = Option<[u8; 32]>;
+
+pub fn assignment_snapshot(path: &Path) -> Result<(Config, AssignmentRevision)> {
+    let config = library::read_config(path)?;
+    let revision = renderer::config_revision(config.as_ref())?;
+    Ok((config.unwrap_or_default(), revision))
+}
+
+pub struct AutomaticApply {
+    pub revision: AssignmentRevision,
+    pub permit: renderer::ApplyPermitKey,
+}
+
+impl AutomaticApply {
+    fn cancelled(&self) -> bool {
+        self.permit.cancelled()
+    }
+
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(!self.cancelled(), "Automatic Apply stopped.");
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct Applied {
+    pub outputs: Vec<Output>,
+    pub revision: AssignmentRevision,
+}
+
+#[derive(Clone)]
+pub struct RotationTargets {
+    pub outputs: Vec<Output>,
+    pub mode: Option<library::GroupMode>,
+}
+
+impl RotationTargets {
+    pub fn capture(
+        config: &Config,
+        connected: &[Output],
+        selected: Option<&Output>,
+        synchronized: bool,
+    ) -> Result<Self> {
+        if let Some(group) = &config.group
+            && synchronized
+        {
+            return Ok(Self {
+                outputs: group.resolve(connected)?.into_iter().cloned().collect(),
+                mode: Some(group.mode),
+            });
+        }
+        let outputs = if synchronized {
+            connected.to_vec()
+        } else {
+            let selected = selected.context("Select a connected display.")?;
+            anyhow::ensure!(
+                config.group.as_ref().is_none_or(|group| !group
+                    .members
+                    .iter()
+                    .any(|key| group.matches_member(key, selected))),
+                "Enable synchronized displays to rotate the current Clone or Span layout."
+            );
+            vec![selected.clone()]
+        };
+        Ok(Self {
+            outputs,
+            mode: None,
+        })
+    }
+}
+
+fn verified_assignment(wallpaper: &str, values: &Overrides) -> Result<Assignment> {
+    let project = renderer::verify_runnable(wallpaper)?;
+    anyhow::ensure!(
+        values.is_empty() || project.kind == "scene",
+        "Property overrides require a scene wallpaper."
+    );
+    Ok(Assignment {
+        wallpaper_id: wallpaper.into(),
+        properties: properties::normalize(&project.properties, values, true)?,
+    })
+}
+
+fn set_group(
+    config: &mut Config,
+    mode: library::GroupMode,
+    targets: &[Output],
+    connected: &[Output],
+    assignment: Assignment,
+) -> Result<()> {
+    let group = library::DisplayGroup {
+        mode,
+        members: targets.iter().map(Output::key).collect(),
+        connector_identities: targets
+            .iter()
+            .filter_map(|output| match (output.key(), &output.identity) {
+                (OutputKey::Connector(name), Some(identity)) => Some((name, identity.clone())),
+                _ => None,
+            })
+            .collect(),
+        assignment,
+    };
+    group.resolve(connected)?;
+    config.group = Some(group);
+    Ok(())
+}
+
+fn prepare_rotation(
+    config: &mut Config,
+    targets: RotationTargets,
+    connected: &[Output],
+    assignment: Assignment,
+) -> Result<Vec<Output>> {
+    anyhow::ensure!(
+        !targets.outputs.is_empty(),
+        "No displays selected for rotation."
+    );
+    confirm_endpoints(&targets.outputs, connected)?;
+    if let Some(group) = &config.group {
+        let overlaps = targets.outputs.iter().any(|target| {
+            group
+                .members
+                .iter()
+                .any(|key| group.matches_member(key, target))
+        });
+        if targets.mode.is_some() || overlaps {
+            let members = group.resolve(connected)?;
+            anyhow::ensure!(
+                members.iter().all(|member| {
+                    targets
+                        .outputs
+                        .iter()
+                        .any(|target| target.same_endpoint(member))
+                }),
+                "The current display group includes displays outside this playlist's targets."
+            );
+            config.group = None;
+        }
+    }
+    if let Some(mode) = targets.mode {
+        set_group(config, mode, &targets.outputs, connected, assignment)?;
+    } else {
+        for output in &targets.outputs {
+            library::assign(config, output, assignment.clone())?;
+        }
+    }
+    Ok(targets.outputs)
+}
+
 pub struct Platform;
 impl Platform {
     pub fn apply(
@@ -366,46 +536,49 @@ impl Platform {
         wallpaper: &str,
         values: &Overrides,
     ) -> Result<Vec<Output>> {
-        let project = renderer::verify_runnable(wallpaper)?;
-        anyhow::ensure!(
-            values.is_empty() || project.kind == "scene",
-            "Property overrides require a scene wallpaper."
-        );
-        let assignment = Assignment {
-            wallpaper_id: wallpaper.into(),
-            properties: properties::normalize(&project.properties, values, true)?,
-        };
-        self.configure(|config| {
+        let assignment = verified_assignment(wallpaper, values)?;
+        self.configure(None, |config| {
             let connected = discover().context("Cannot list connected Wayland displays.")?;
             confirm_endpoints(std::slice::from_ref(output), &connected)?;
             if let Some((mode, targets)) = group {
                 confirm_endpoints(&targets, &connected)?;
-                let group = library::DisplayGroup {
-                    mode,
-                    members: targets.iter().map(Output::key).collect(),
-                    connector_identities: targets
-                        .iter()
-                        .filter_map(|output| match (output.key(), &output.identity) {
-                            (OutputKey::Connector(name), Some(identity)) => {
-                                Some((name, identity.clone()))
-                            }
-                            _ => None,
-                        })
-                        .collect(),
-                    assignment,
-                };
-                group.resolve(&connected)?;
-                config.group = Some(group);
+                set_group(config, mode, &targets, &connected, assignment)?;
                 Ok(targets)
             } else {
                 config.group = None;
                 assign_properties(config, output, &assignment, &connected)
             }
         })
+        .map(|applied| applied.outputs)
+    }
+
+    pub fn rotate(
+        &self,
+        targets: RotationTargets,
+        wallpaper: &str,
+        values: &Overrides,
+        automatic: &AutomaticApply,
+    ) -> Result<Applied> {
+        automatic.check()?;
+        let assignment = verified_assignment(wallpaper, values)?;
+        self.configure(Some(automatic), |config| {
+            let connected = discover().context("Cannot list connected Wayland displays.")?;
+            prepare_rotation(config, targets, &connected, assignment)
+        })
     }
 
     pub fn restore_profile(&self, name: &str, snapshot: &[Output]) -> Result<Vec<Output>> {
-        self.configure(|config| {
+        self.restore_profile_with(name, snapshot, None)
+            .map(|applied| applied.outputs)
+    }
+
+    pub fn restore_profile_with(
+        &self,
+        name: &str,
+        snapshot: &[Output],
+        automatic: Option<&AutomaticApply>,
+    ) -> Result<Applied> {
+        self.configure(automatic, |config| {
             let profiles = library::load_profiles(&library::config_path())?;
             let saved = profiles
                 .get(name)
@@ -424,16 +597,18 @@ impl Platform {
     }
 
     pub fn restore_independent(&self, snapshot: &[Output]) -> Result<Vec<Output>> {
-        self.configure(|config| {
+        self.configure(None, |config| {
             config.group = None;
             layout_targets(config, snapshot)
         })
+        .map(|applied| applied.outputs)
     }
 
     fn configure(
         &self,
+        automatic: Option<&AutomaticApply>,
         prepare: impl FnOnce(&mut Config) -> Result<Vec<Output>>,
-    ) -> Result<Vec<Output>> {
+    ) -> Result<Applied> {
         anyhow::ensure!(
             cfg!(target_os = "linux"),
             "Apply is currently supported on Linux only"
@@ -443,13 +618,27 @@ impl Platform {
             &library::config_path(),
             prepare,
             &request_id,
+            automatic,
             renderer::read_live_supervisor_status,
             |id, expected| {
                 renderer::plan(Some(&expected), true)?;
-                renderer::write_apply_request(id, Some(expected))
+                if let Some(automatic) = automatic {
+                    automatic.check()?;
+                }
+                let request = match automatic {
+                    Some(automatic) => renderer::RequestedApply::Automatic {
+                        permit: automatic.permit.token.clone(),
+                        staged: expected,
+                    },
+                    None => renderer::RequestedApply::Manual(expected),
+                };
+                renderer::write_apply_request(id, Some(request))
             },
             renderer::clear_apply_request_if,
             || {
+                if automatic.is_some_and(AutomaticApply::cancelled) {
+                    return Ok(());
+                }
                 let result = std::process::Command::new("systemctl")
                     .args([
                         "--user",
@@ -773,6 +962,7 @@ mod tests {
                 })
             },
             |_| true,
+            || false,
         );
         assert_eq!(outcome, Err("exit status: 1".into()));
 
@@ -808,6 +998,7 @@ mod tests {
                 }
             },
             |proc| proc == p2,
+            || false,
         );
         assert!(outcome.is_ok());
 
@@ -835,6 +1026,7 @@ mod tests {
                 })
             },
             |_| true,
+            || false,
         );
         assert!(outcome.is_ok());
 
@@ -870,8 +1062,229 @@ mod tests {
                 })
             },
             |proc| proc == p2,
+            || false,
         );
         assert!(outcome.is_err());
+    }
+
+    #[test]
+    fn synchronized_rotation_checks_every_endpoint_before_changing_any_assignment() {
+        let equipped = |mut output: Output, global| {
+            output.lifetime = Some(OutputLifetime {
+                socket: (1, 2),
+                global,
+            });
+            assign_identities(std::slice::from_mut(&mut output));
+            output
+        };
+        let first = equipped(output("DP-1", "Acme", "Left", "01"), 1);
+        let second = equipped(output("DP-2", "Acme", "Right", "02"), 2);
+        let other = equipped(output("DP-3", "Acme", "Other", "03"), 3);
+        let original = Assignment {
+            wallpaper_id: "333".into(),
+            ..Default::default()
+        };
+        let next = Assignment {
+            wallpaper_id: "444".into(),
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        for display in [&first, &second, &other] {
+            config.insert(display, original.clone());
+        }
+        let baseline = config.clone();
+        let targets = RotationTargets {
+            outputs: vec![first.clone(), second.clone()],
+            mode: None,
+        };
+        assert!(
+            prepare_rotation(
+                &mut config,
+                targets.clone(),
+                std::slice::from_ref(&first),
+                next.clone()
+            )
+            .is_err()
+        );
+        assert_eq!(config, baseline);
+
+        let replacement = equipped(output("DP-2", "Acme", "Replacement", "09"), 4);
+        assert!(
+            prepare_rotation(
+                &mut config,
+                targets.clone(),
+                &[first.clone(), replacement],
+                next.clone()
+            )
+            .is_err()
+        );
+        assert_eq!(config, baseline);
+
+        let connected = [first.clone(), second.clone(), other.clone()];
+        assert_eq!(
+            prepare_rotation(&mut config, targets, &connected, next.clone()).unwrap(),
+            vec![first.clone(), second.clone()]
+        );
+        assert_eq!(config.get(&first), Some(&next));
+        assert_eq!(config.get(&second), Some(&next));
+        assert_eq!(config.get(&other), Some(&original));
+    }
+
+    #[test]
+    fn rotation_preserves_groups_outside_its_captured_targets() {
+        let connected = ["DP-1", "DP-2", "DP-3"].map(|name| Output {
+            name: name.into(),
+            lifetime: Some(OutputLifetime {
+                socket: (1, 2),
+                global: u32::from(name.as_bytes()[3]),
+            }),
+            ..Default::default()
+        });
+        let wallpaper = |id: &str| Assignment {
+            wallpaper_id: id.into(),
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        let first =
+            RotationTargets::capture(&config, &connected, Some(&connected[0]), false).unwrap();
+        let all = RotationTargets::capture(&config, &connected, Some(&connected[0]), true).unwrap();
+        assert_eq!(first.outputs, connected[..1]);
+        assert_eq!(all.outputs, connected);
+
+        set_group(
+            &mut config,
+            library::GroupMode::Span,
+            &connected[1..],
+            &connected,
+            wallpaper("22"),
+        )
+        .unwrap();
+        let saved_group = config.group.clone();
+        let first =
+            RotationTargets::capture(&config, &connected, Some(&connected[0]), false).unwrap();
+        assert_eq!(first.outputs, connected[..1]);
+        assert!(RotationTargets::capture(&config, &connected, Some(&connected[1]), false).is_err());
+        assert_eq!(
+            prepare_rotation(&mut config, first, &connected, wallpaper("33")).unwrap(),
+            connected[..1]
+        );
+        assert_eq!(config.group, saved_group);
+        assert_eq!(config.effective(&connected[1]), Some(&wallpaper("22")));
+
+        let partial = RotationTargets {
+            outputs: connected[1..2].to_vec(),
+            mode: None,
+        };
+        assert!(prepare_rotation(&mut config, partial, &connected, wallpaper("99")).is_err());
+        assert_eq!(config.group, saved_group);
+
+        let span =
+            RotationTargets::capture(&config, &connected, Some(&connected[0]), true).unwrap();
+        assert_eq!(span.outputs, connected[1..]);
+        assert_eq!(span.mode, Some(library::GroupMode::Span));
+        prepare_rotation(&mut config, span, &connected, wallpaper("44")).unwrap();
+        let group = config.group.unwrap();
+        assert_eq!(group.mode, library::GroupMode::Span);
+        assert_eq!(
+            group.members,
+            connected[1..]
+                .iter()
+                .map(Output::key)
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+        assert_eq!(group.assignment, wallpaper("44"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automation_does_not_overwrite_an_external_assignment_change() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("assignments.json");
+        let permit = renderer::ApplyPermit::test_at(dir.path()).unwrap();
+        let automatic = AutomaticApply {
+            revision: assignment_snapshot(&path).unwrap().1,
+            permit: permit.key(),
+        };
+        let display = output("DP-1", "Acme", "Left", "01");
+        library::save_assignment(&path, &display, "333").unwrap();
+        let error = apply_with(
+            &path,
+            |_| panic!("An external assignment superseded this session"),
+            "automatic",
+            Some(&automatic),
+            || None,
+            |_, _| panic!("No Apply request should be staged"),
+            |_| panic!("No Apply request should need cleanup"),
+            || panic!("The service should not be contacted"),
+            || None,
+            |_| true,
+            ACK_TIMEOUT,
+            RESTART_HANDOFF,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("changed outside"));
+        assert_eq!(
+            library::load_config(&path)
+                .unwrap()
+                .get(&display)
+                .unwrap()
+                .wallpaper_id,
+            "333"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopped_rotation_cannot_stage_and_clears_an_outstanding_request() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("assignments.json");
+        let request = dir.path().join("request");
+        for stop_during_prepare in [true, false] {
+            let permit = renderer::ApplyPermit::test_at(dir.path()).unwrap();
+            let automatic = AutomaticApply {
+                revision: None,
+                permit: permit.key(),
+            };
+            let permit = std::cell::RefCell::new(Some(permit));
+            let result = apply_with(
+                &path,
+                |_| {
+                    if stop_during_prepare {
+                        permit.borrow_mut().take();
+                    }
+                    Ok(Vec::new())
+                },
+                "automatic",
+                Some(&automatic),
+                || None,
+                |id, _| {
+                    assert!(!stop_during_prepare, "Stop must prevent publication");
+                    std::fs::write(&request, id)?;
+                    Ok(())
+                },
+                |id| {
+                    assert_eq!(std::fs::read_to_string(&request).unwrap(), id);
+                    std::fs::remove_file(&request).unwrap();
+                },
+                || {
+                    permit.borrow_mut().take();
+                    Ok(())
+                },
+                || None,
+                |_| true,
+                ACK_TIMEOUT,
+                RESTART_HANDOFF,
+            );
+            assert!(result.unwrap_err().to_string().contains("stopped"));
+            assert!(!request.exists());
+            assert!(!path.exists());
+        }
     }
 
     #[test]
@@ -911,6 +1324,7 @@ mod tests {
             &path,
             |config| assign_properties(config, &target, &wallpaper, &[]),
             "req-cmd-fail",
+            None,
             || Some(before.clone()),
             |_, _| Ok(()),
             |_| {},
@@ -938,6 +1352,7 @@ mod tests {
             &path,
             |config| assign_properties(config, &target, &wallpaper, &[]),
             "req-omitted",
+            None,
             || Some(before.clone()),
             |_, _| Ok(()),
             |_| {},
@@ -981,6 +1396,7 @@ mod tests {
             &path,
             |config| assign_properties(config, &target, &wallpaper, &[]),
             "req-fallback",
+            None,
             || Some(before.clone()),
             |_, _| Ok(()),
             |_| {},
@@ -1050,6 +1466,7 @@ mod tests {
             &path,
             |config| assign_properties(config, &first, &updated, &connected),
             "req-cold",
+            None,
             || None,
             |request, expected| {
                 assert_eq!(request, "req-cold");
@@ -1119,6 +1536,7 @@ mod tests {
             &path,
             |config| assign_properties(config, &output, &wallpaper, &[]),
             "reset",
+            None,
             || None,
             |id, expected| {
                 assert_eq!(id, "reset");
