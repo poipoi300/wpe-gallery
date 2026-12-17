@@ -607,6 +607,52 @@ Apply, and restores focus after Escape. An isolated
 headless Wayland run checked both 344 and 268 pixel inspector widths and the
 dialog's available, unavailable, and failed-probe states with a stub renderer.
 
+### Gallery notices
+
+The inspector notes the cursor, mono audio and audio-vortex gaps above on the
+scene wallpapers they affect. `wpe-gallery --renderer-gaps` prints the probe.
+The button note rests on the tested commit's source, where `cursorLeftDown`
+always returns false (linked in the table above).
+
+- Offline Rust tests build synthetic renderers: a wrapper script, an ELF
+  executable and a helper library with chosen strings, and a synthetic pacman
+  database. The cursor gap holds only when `cursorLeftDown` is present and
+  no documented cursor event is. Each event name, in either file, means
+  fixed. Similar names such as `cursorUpdate` don't count. A missing anchor,
+  an unreadable, missing or oversized file, or no renderer means unknown.
+  Markers split across every read boundary are found.
+- The tested-build gaps hold only when exactly one `linux-wallpaperengine*`
+  package owns the helper library, its version is a VCS build
+  `r<n>.<commit>-<rel>` of a tested commit (7 to 40 hex digits, prefix
+  match), and the library is not newer than the install date. These are
+  unknown: other commits, release versions, epochs, two owners, foreign
+  owners, prefix-only paths, modified files, missing databases, databases
+  past the entry limit, and malformed, conflicting or oversized `desc` files.
+- Scene detection reads `scene.json` loose or from `scene.pkg`. It needs
+  `export function <event>(`, or a `.cursorLeftDown` read, in a `script`
+  value's code. Comments, string and template literals, other keys, unexported
+  functions, longer names and broken JSON don't count. Regex literals are read
+  as code, so a quote inside one spoils only its line. A library scan sets
+  `cursor_events` and `cursor_button` only for matching scenes.
+- A GPUI test opens each of four wallpapers under four probe results: none
+  confirmed, cursor only, tested build only, and both. A handler scene, a
+  web wallpaper declaring audio and handlers, a button scene and a plain
+  scene show exactly the expected rows, notes and general audio hint, and
+  diagnostics stay clear.
+- On the host's stock package `linux-wallpaperengine-git r643.a0ddce58-2`,
+  `--renderer-gaps` reported `cursor_events: true` and
+  `tested_build: "r643.a0ddce58-2"`. The probe only read the renderer files
+  and the package database.
+- In a private headless Sway at 1280 × 1100, the real gallery showed the
+  synthetic pointer scene with **Pointer reactive** and the cursor note, and
+  the synthetic spectrum scene with the mono and swirl note in place of the
+  general audio hint. Neither changed the header diagnostics.
+
+To mark another build as affected after re-running the audio probes and
+checking `cursorLeftDown` on it, add its commit to `TESTED_AFFECTED_COMMITS`
+in `src/renderer/capabilities.rs` and record the result here. A build that
+fixes them needs no change, because only listed commits show the notes.
+
 ## Steam Workshop browser handoff (#2)
 
 The GPUI tests use synthetic installed items to check the browser destinations,

@@ -192,6 +192,7 @@ Diagnostics:
 wpe-gallery --scan                    # JSON library, metadata, warnings, outputs
 wpe-gallery --select 1234567890       # initially select an installed Workshop ID
 wpe-gallery --diagnose-renderer       # read-only ELF linkage check for CEF web startup (#9)
+wpe-gallery --renderer-gaps           # read-only check for renderer gaps the inspector explains (#8)
 wpe-gallery --audio-status            # JSON live audio state of the running wallpaper (Linux)
 WPE_GALLERY_LOG=info wpe-gallery      # GPUI/renderer log (default: warn) on stderr
 ```
@@ -448,6 +449,32 @@ Upstream tracks this link-order defect in
 - **Remaining scope:** Synthetic local checks do not validate specific Steam Workshop
   items (such as `1589757429`), NVIDIA/niri sessions, or live systemd units; those
   remain tracked under issue `#9`.
+
+### Renderer gap notices
+
+The inspector explains confirmed linux-wallpaperengine gaps on scene
+wallpapers they affect, instead of working around them:
+
+- **Pointer reactive** scenes have scripts that export a SceneScript cursor
+  handler such as `cursorClick`, or read the button state
+  `input.cursorLeftDown`; comments and strings don't count.
+  - Handler scenes note that the renderer doesn't send clicks or pointer
+    movement to those scripts. The gallery shows this while the renderer's
+    files name `cursorLeftDown` but none of the documented cursor events, so
+    a renderer that adds them drops the note.
+  - Button scenes note that the renderer never reports a pressed button,
+    which only a tested build below shows.
+- **Audio reactive** scenes note that the renderer captures sound in mono and
+  that particles set to swirl with sound stay still.
+
+Nothing in the renderer's files shows the button, mono or swirl gaps. Those
+notes appear only for a pacman package built from a commit where they were
+found (currently `a0ddce58`), and only while its library is unchanged since
+install. Any other build gets no note, or the general audio hint, until it is
+re-tested. Web wallpapers get neither note, because their input and audio
+were not tested. `wpe-gallery --renderer-gaps` prints which gaps the probe
+confirmed. It reads the renderer's files and the package database without
+running anything.
 
 ### Seamless swap
 

@@ -118,7 +118,11 @@ Escape returns focus to the gallery.
 
 Projects that declare audio processing show that declaration with a renderer
 compatibility hint. On Linux, the same group opens the existing Wallpaper
-playback dialog to check Audio processing.
+playback dialog to check Audio processing. Scenes whose scripts handle cursor
+events or read the button state show a Pointer reactive row in the same style.
+When the renderer probe confirms a gap for a scene, a muted line under the
+matching row explains it in place of the general hint; the notes never add a
+warning colour or a diagnostics entry.
 
 ## Components and states
 
