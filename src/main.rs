@@ -31,6 +31,8 @@ type VerifyFn =
     dyn Fn(Vec<(String, PathBuf)>, futures::channel::mpsc::UnboundedSender<Update>) + Send + Sync;
 type RendererProbeFn = dyn Fn() -> renderer::compat::RendererDiagnostic + Send + Sync;
 type PlaybackProbeFn = dyn Fn() -> anyhow::Result<renderer::playback::Capabilities> + Send + Sync;
+#[cfg(target_os = "linux")]
+type AudioProbeFn = dyn Fn() -> renderer::audio::Status + Send + Sync;
 
 #[derive(Clone)]
 struct GalleryEnv {
@@ -43,6 +45,8 @@ struct GalleryEnv {
     verifier: Arc<VerifyFn>,
     renderer_probe: Arc<RendererProbeFn>,
     playback_probe: Arc<PlaybackProbeFn>,
+    #[cfg(target_os = "linux")]
+    audio_probe: Arc<AudioProbeFn>,
 }
 
 impl GalleryEnv {
@@ -57,6 +61,8 @@ impl GalleryEnv {
             verifier: Arc::new(verify_all),
             renderer_probe: Arc::new(renderer::compat::diagnose_default),
             playback_probe: Arc::new(renderer::playback::Capabilities::probe),
+            #[cfg(target_os = "linux")]
+            audio_probe: Arc::new(renderer::audio::probe),
         }
     }
 }
@@ -1376,6 +1382,11 @@ fn main() -> anyhow::Result<()> {
         println!("{}", serde_json::to_string(&renderer::arguments()?)?);
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if args.get(1).is_some_and(|a| a == "--audio-status") {
+        println!("{}", serde_json::to_string(&renderer::audio::probe())?);
+        return Ok(());
+    }
     if args.get(1).is_some_and(|a| a == "--diagnose-renderer") {
         let diag = match args.get(2) {
             Some(path) => renderer::compat::diagnose_renderer(std::path::Path::new(path)),
@@ -1567,6 +1578,9 @@ mod tests {
                     hwdec: true,
                 })
             }),
+            // Never read the host's sound server.
+            #[cfg(target_os = "linux")]
+            audio_probe: Arc::new(|| renderer::audio::Status::NotRunning),
         }
     }
 
@@ -2466,6 +2480,132 @@ mod tests {
             assert!(!window.has_active_dialog(cx));
             assert_eq!(window.focused(cx), previous_focus);
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn live_audio_reports_each_state_over_the_playback_dialog(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, px, size};
+        use gpui_component::WindowExt;
+        use renderer::audio::{Flags, Level, Output, RendererAudio, Status, Summary};
+
+        let playing = RendererAudio {
+            pid: 81,
+            started_with: Flags {
+                silent: false,
+                automute: true,
+                volume: Some(50),
+                audio_processing: true,
+            },
+            outputs: vec![Output {
+                label: "Scene sound (all displays)".into(),
+                sink: "Synthetic sink".into(),
+                volume: vec![40, 60],
+                muted: false,
+                paused: false,
+                level: Level::Sound,
+            }],
+            captures: vec!["Monitor of Synthetic sink".into()],
+            automuting_apps: Vec::new(),
+            summary: Summary::Playing {
+                sink: "Synthetic sink".into(),
+            },
+        };
+        let states = [
+            (Status::NotRunning, "live-audio-not_running"),
+            (Status::NoRenderer, "live-audio-no_renderer"),
+            (Status::ToolsMissing, "live-audio-tools_missing"),
+            (
+                Status::ServerUnavailable {
+                    detail: "pactl failed (exit status: 1).".into(),
+                },
+                "live-audio-server_unavailable",
+            ),
+            (
+                Status::Ready {
+                    renderers: vec![playing.clone()],
+                },
+                "live-audio-renderer-0",
+            ),
+            (
+                Status::Ready {
+                    renderers: vec![playing.clone(), playing],
+                },
+                "live-audio-renderer-1",
+            ),
+        ];
+        let queue = Arc::new(std::sync::Mutex::new(
+            states
+                .iter()
+                .map(|(status, _)| status.clone())
+                .collect::<std::collections::VecDeque<_>>(),
+        ));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = test_env(tmp.path());
+        let (next, counter) = (queue.clone(), calls.clone());
+        env.audio_probe = Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            next.lock().unwrap().pop_front().unwrap()
+        });
+        let (window, _) = open_gallery(cx, vec![wallpaper("1001")], Vec::new(), Some(0), env);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.simulate_resize(size(px(1280.), px(800.)));
+        cx.run_until_parked();
+        view.simulate_keystrokes("ctrl-shift-p");
+        cx.run_until_parked();
+        let playback = view.update(|window, cx| window.focused(cx).unwrap());
+        let opener = view.update(|window, cx| {
+            for _ in 0..32 {
+                if window
+                    .context_stack()
+                    .iter()
+                    .any(|ctx| ctx.contains("PlaybackLiveAudio"))
+                {
+                    return window.focused(cx).unwrap();
+                }
+                window.focus_next();
+            }
+            panic!("Check live audio must be reachable through the focus order");
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        view.simulate_keystrokes("enter");
+        view.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        let live = view.update(|window, cx| window.focused(cx).unwrap());
+        view.update(|window, cx| assert!(!playback.contains_focused(window, cx)));
+        cx.run_until_parked();
+
+        for (index, (_, selector)) in states.iter().enumerate() {
+            if index > 0 {
+                let refresh = view.debug_bounds("live-audio-refresh").unwrap();
+                view.simulate_click(refresh.center(), Modifiers::default());
+                cx.run_until_parked();
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), index + 1);
+            view.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            // Selectors are new per state: gpui keeps old debug bounds.
+            assert!(view.debug_bounds(selector).is_some(), "{selector}");
+        }
+
+        view.update(|window, _| live.focus(window));
+        for _ in 0..4 {
+            view.simulate_keystrokes("tab");
+            view.update(|window, cx| assert!(live.contains_focused(window, cx)));
+        }
+        view.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.update(|window, cx| {
+            assert!(window.has_active_dialog(cx), "Escape closed both dialogs");
+            assert!(
+                opener.is_focused(window),
+                "focus did not return to the button"
+            );
+        });
+        view.simulate_keystrokes("escape");
+        view.update(|window, cx| assert!(!window.has_active_dialog(cx)));
     }
 
     #[cfg(target_os = "linux")]

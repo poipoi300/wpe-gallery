@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod audio;
 mod automation;
 mod dialogs;
 mod header;
