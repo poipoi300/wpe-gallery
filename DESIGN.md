@@ -61,7 +61,12 @@ The library opens directly on the grid beneath a compact wrapping browsing heade
 
 The right-hand inspector contains the display menu and settings gear. Drag its divider to resize it from the default width of 344 logical pixels. The gear holds thumbnail size, artwork edge lighting, the Safe only filter and Reload reviews. Thumbnail size, lighting, preferred sidebar width and sort order persist between launches; favourites and named collections persist separately in `collections.json`.
 
-The inspector fits the entire selected preview in an aspect-aware frame. A favourite toggle sits beside the title. It lists tags, type, content rating, resolution, file size, updated and added dates, Workshop ID, property count, collection memberships (with a “New collection…” dialog), description, verification status and compatibility notes (including unsupported wallpaper types and detected renderer CEF link-order warnings for web wallpapers). Review details expand to show the reviewer, date, notes and hash. The body scrolls independently above the pinned Apply button.
+The inspector fits the entire selected preview in an aspect-aware frame. A favourite toggle sits beside the title. It lists tags, type, content rating, resolution, file size, updated and added dates, Workshop ID, property count, collection memberships (with a “New collection…” dialog), description, verification status and compatibility notes (including unsupported wallpaper types and detected renderer CEF link-order warnings for web wallpapers). Review details expand to show the reviewer, date, notes and hash. The body scrolls independently above the pinned Apply button. Scene properties
+sit below metadata and collections. Each control has a visible default, and
+edited rows offer Reset. Save properties preserves choices for the wallpaper.
+The editor uses a hex field with a swatch for colors, step buttons next to
+sliders and plain path inputs for local files. F6 enters the controls and
+Escape returns focus to the gallery.
 
 ## Components and states
 

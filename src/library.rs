@@ -205,7 +205,7 @@ pub fn scan_roots_with_cancel(
     (items, warnings)
 }
 const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024;
-fn read_project_json(path: &Path) -> Result<serde_json::Value> {
+pub(crate) fn read_project_json(path: &Path) -> Result<serde_json::Value> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -373,7 +373,7 @@ fn read(path: &Path) -> Result<Wallpaper> {
 pub struct Assignment {
     pub wallpaper_id: String,
     #[serde(default)]
-    pub properties: BTreeMap<String, serde_json::Value>,
+    pub properties: crate::properties::Overrides,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -402,7 +402,14 @@ impl Config {
             .identity
             .as_ref()
             .and_then(|i| self.displays.get(i))
-            .or_else(|| self.outputs.get(&output.name))
+            .or_else(|| self.get_connector(output))
+    }
+    /// Older connector entries can identify a wallpaper when a monitor gains
+    /// an identity. Overrides require an explicit Apply to that display.
+    pub(crate) fn get_connector(&self, output: &Output) -> Option<&Assignment> {
+        self.outputs
+            .get(&output.name)
+            .filter(|a| output.identity.is_none() || a.properties.is_empty())
     }
     /// The exact key `insert` uses for `output`, without falling back from a display to its connector.
     pub fn get_exact(&self, output: &Output) -> Option<&Assignment> {
@@ -418,6 +425,13 @@ impl Config {
             None => self.outputs.insert(output.name.clone(), assignment),
         };
     }
+    pub(crate) fn has_properties(&self) -> bool {
+        self.outputs
+            .values()
+            .chain(self.displays.values())
+            .any(|a| !a.properties.is_empty())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.outputs.is_empty() && self.displays.is_empty()
     }
@@ -456,135 +470,114 @@ pub fn lock_config(path: &Path) -> Result<ConfigLock> {
     lock.lock()?;
     Ok(ConfigLock(lock))
 }
-fn write_config_bytes(path: &Path, config: &Config) -> Result<Vec<u8>> {
+pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let parent = path.parent().unwrap();
     fs::create_dir_all(parent)?;
-    let mut bytes = serde_json::to_vec_pretty(config)?;
-    bytes.push(b'\n');
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(&bytes)?;
+    temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     temp.persist(path)?;
-    Ok(bytes)
-}
-/// Atomically writes `config` to `path` via a synced temporary file in the same directory.
-pub fn write_config(path: &Path, config: &Config) -> Result<()> {
-    write_config_bytes(path, config)?;
     Ok(())
 }
-/// Exact prior state for a single assignment write, guarding rollback against concurrent edits.
+
+/// Atomically writes `config` to `path` via a synced temporary file in the same directory.
+pub fn write_config(path: &Path, config: &Config) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(config)?;
+    bytes.push(b'\n');
+    write_atomic_bytes(path, &bytes)
+}
+
+/// Exact prior bytes and the expected current bytes for a conditional rollback.
 #[derive(Clone, Debug)]
 pub struct AssignmentUndo {
-    existed: bool,
-    display_key: Option<String>,
-    prev_display: Option<Assignment>,
-    connector_key: String,
-    prev_connector: Option<Assignment>,
-    written_bytes: Vec<u8>,
+    previous: Option<Vec<u8>>,
+    written: Vec<u8>,
 }
-/// Assigns wallpaper `id` to `output` while holding `ConfigLock`, returning the undo record.
-pub fn save_assignment_locked(
+
+pub(crate) fn edit_assignments_locked<T>(
     _lock: &ConfigLock,
+    path: &Path,
+    edit: impl FnOnce(&mut Config) -> Result<T>,
+) -> Result<(AssignmentUndo, T)> {
+    let previous = match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut config: Config = match &previous {
+        Some(bytes) => serde_json::from_slice(bytes)?,
+        None => Config::default(),
+    };
+    anyhow::ensure!(
+        config.version == 1,
+        "unsupported assignments version {}",
+        config.version
+    );
+    let result = edit(&mut config)?;
+    let mut written = serde_json::to_vec_pretty(&config)?;
+    written.push(b'\n');
+    write_atomic_bytes(path, &written)?;
+    Ok((AssignmentUndo { previous, written }, result))
+}
+
+pub(crate) fn assign(config: &mut Config, output: &Output, assignment: Assignment) -> Result<()> {
+    anyhow::ensure!(
+        !output.name.is_empty() && crate::safety::valid_id(&assignment.wallpaper_id),
+        "invalid assignment"
+    );
+    if output.identity.is_some() {
+        config.outputs.remove(&output.name);
+    }
+    config.insert(output, assignment);
+    Ok(())
+}
+
+/// Assigns a wallpaper while holding the lock, keeping properties when its ID is unchanged.
+pub fn save_assignment_locked(
+    lock: &ConfigLock,
     path: &Path,
     output: &Output,
     id: &str,
 ) -> Result<AssignmentUndo> {
-    anyhow::ensure!(
-        !output.name.is_empty() && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
-        "invalid assignment"
-    );
-    let (existed, mut config) = match fs::read(path) {
-        Ok(bytes) => {
-            let c: Config = serde_json::from_slice(&bytes)?;
-            anyhow::ensure!(
-                c.version == 1,
-                "unsupported assignments version {}",
-                c.version
-            );
-            (true, c)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, Config::default()),
-        Err(e) => return Err(e.into()),
-    };
-    let display_key = output.identity.clone();
-    let prev_display = display_key
-        .as_ref()
-        .and_then(|k| config.displays.get(k).cloned());
-    let connector_key = output.name.clone();
-    let prev_connector = config.outputs.get(&connector_key).cloned();
-    let old = config.get(output).filter(|a| a.wallpaper_id == id).cloned();
-    if output.identity.is_some() {
-        config.outputs.remove(&output.name);
-    }
-    config.insert(
-        output,
-        old.unwrap_or(Assignment {
-            wallpaper_id: id.into(),
-            ..Default::default()
-        }),
-    );
-    let written_bytes = write_config_bytes(path, &config)?;
-    Ok(AssignmentUndo {
-        existed,
-        display_key,
-        prev_display,
-        connector_key,
-        prev_connector,
-        written_bytes,
-    })
+    let (undo, ()) = edit_assignments_locked(lock, path, |config| {
+        let assignment = config
+            .get_exact(output)
+            .or_else(|| config.outputs.get(&output.name))
+            .filter(|a| a.wallpaper_id == id)
+            .cloned()
+            .unwrap_or_else(|| Assignment {
+                wallpaper_id: id.into(),
+                ..Default::default()
+            });
+        assign(config, output, assignment)
+    })?;
+    Ok(undo)
 }
-/// Assigns wallpaper `id` to `output`, keeping its properties when the wallpaper is unchanged. A
-/// display with an identity drops its connector entry so the two never disagree.
+
 pub fn save_assignment(path: &Path, output: &Output, id: &str) -> Result<()> {
     let lock = lock_config(path)?;
     save_assignment_locked(&lock, path, output, id)?;
     Ok(())
 }
-/// Reverts the exact write recorded in `undo`, restoring file absence and both affected keys,
-/// only if `path` still contains the bytes written by that request.
+
+/// Reverts the write only while the whole file still matches that request.
 pub fn restore_assignment_locked(
     _lock: &ConfigLock,
     path: &Path,
     undo: &AssignmentUndo,
 ) -> Result<()> {
-    let current_bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    match fs::read(path) {
+        Ok(bytes) if bytes == undo.written => (),
+        Ok(_) => return Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
-    };
-    if current_bytes != undo.written_bytes {
-        return Ok(());
     }
-    if !undo.existed {
-        match fs::remove_file(path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        }
+    if let Some(previous) = &undo.previous {
+        write_atomic_bytes(path, previous)?;
+    } else {
+        fs::remove_file(path)?;
     }
-    let mut config: Config = serde_json::from_slice(&current_bytes)?;
-    if let Some(key) = &undo.display_key {
-        match &undo.prev_display {
-            Some(prev) => {
-                config.displays.insert(key.clone(), prev.clone());
-            }
-            None => {
-                config.displays.remove(key);
-            }
-        }
-    }
-    match &undo.prev_connector {
-        Some(prev) => {
-            config
-                .outputs
-                .insert(undo.connector_key.clone(), prev.clone());
-        }
-        None => {
-            config.outputs.remove(&undo.connector_key);
-        }
-    }
-    write_config_bytes(path, &config)?;
     Ok(())
 }
 #[cfg(test)]

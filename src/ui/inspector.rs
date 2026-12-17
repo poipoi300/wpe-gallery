@@ -482,6 +482,9 @@ impl Gallery {
                     .child(fields)
                     .child(Divider::horizontal())
                     .child(self.collections_section(&item_id, cx))
+                    .when_some(self.properties_section(item, cx), |s, properties| {
+                        s.child(Divider::horizontal()).child(properties)
+                    })
                     .when(!item.description.trim().is_empty(), |s| {
                         s.child(Divider::horizontal()).child(
                             v_flex()
@@ -520,6 +523,23 @@ impl Gallery {
                         )
                     }),
             );
+        let shared = self.outputs.get(self.output).is_some_and(|target| {
+            self.outputs.iter().any(|output| {
+                output.name != target.name
+                    && self
+                        .assignments
+                        .get(output)
+                        .is_some_and(|assignment| assignment.wallpaper_id == item.id)
+                    && (item
+                        .properties
+                        .as_object()
+                        .is_some_and(|map| !map.is_empty())
+                        || self
+                            .assignments
+                            .get(output)
+                            .is_some_and(|a| !a.properties.is_empty()))
+            })
+        });
         let footer = v_flex()
             .flex_shrink_0()
             .px_5()
@@ -527,6 +547,14 @@ impl Gallery {
             .gap_2()
             .border_t_1()
             .border_color(rgb(EDGE))
+            .when(shared, |s| {
+                s.child(
+                    muted(
+                        "Apply shares these properties with other displays using this wallpaper.",
+                    )
+                    .text_xs(),
+                )
+            })
             .when(!self.status.is_empty(), |s| {
                 s.child(muted(self.status.clone()))
             })
@@ -544,7 +572,12 @@ impl Gallery {
                             |o| format!("Apply to {}", o.label()),
                         )
                     })
-                    .disabled(self.busy || !applicable || self.outputs.is_empty())
+                    .disabled(
+                        self.busy
+                            || !applicable
+                            || self.outputs.is_empty()
+                            || self.properties_invalid(item),
+                    )
                     .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
             );
         pane.child(tools).child(body).child(footer)

@@ -1,13 +1,16 @@
 use crate::{
     backend::Output,
     library::{self, Assignment, Config},
+    properties::{self, Definition},
     safety,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    fmt,
     path::PathBuf,
+    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -47,6 +50,14 @@ pub struct SupervisorStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyRequest {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<ExpectedApply>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectedApply {
+    pub assignments: Config,
+    pub require_readiness: bool,
 }
 
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -116,7 +127,7 @@ mod runtime_store {
         sync::atomic::{AtomicU64, Ordering},
     };
 
-    const MAX_RUNTIME_BYTES: u64 = 64 * 1024;
+    const MAX_RUNTIME_BYTES: u64 = 256 * 1024;
     const SUBDIR: &CStr = c"wpe-gallery";
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -245,6 +256,10 @@ mod runtime_store {
         }
 
         pub fn write_atomic(&self, name: &CStr, bytes: &[u8]) -> Result<()> {
+            ensure!(
+                bytes.len() as u64 <= MAX_RUNTIME_BYTES,
+                "Runtime file is too large."
+            );
             let (tmp, mut file) = {
                 let mut created = None;
                 for _ in 0..16 {
@@ -330,16 +345,18 @@ pub fn read_live_supervisor_status() -> Option<SupervisorStatus> {
 }
 
 #[cfg(unix)]
-pub(crate) fn write_apply_request(id: &str) -> Result<()> {
-    let Some(dir) = runtime_store::RuntimeDir::open(true)? else {
-        return Ok(());
-    };
-    let bytes = serde_json::to_vec(&ApplyRequest { id: id.into() })?;
+pub(crate) fn write_apply_request(id: &str, expected: Option<ExpectedApply>) -> Result<()> {
+    let dir = runtime_store::RuntimeDir::open(true)?
+        .context("The renderer runtime directory is unavailable.")?;
+    let bytes = serde_json::to_vec(&ApplyRequest {
+        id: id.into(),
+        expected,
+    })?;
     dir.write_atomic(REQUEST_FILE, &bytes)
 }
 
 #[cfg(not(unix))]
-pub(crate) fn write_apply_request(_id: &str) -> Result<()> {
+pub(crate) fn write_apply_request(_id: &str, _expected: Option<ExpectedApply>) -> Result<()> {
     Ok(())
 }
 
@@ -419,6 +436,7 @@ struct Selection {
     selected: Config,
     paths: BTreeMap<String, PathBuf>,
     fallbacks: Config,
+    projects: BTreeMap<String, VerifiedProject>,
 }
 /// Picks a verified wallpaper per enabled output and the connector each renders on.
 ///
@@ -427,11 +445,13 @@ struct Selection {
 /// keyed by connector.
 fn choose<F>(requested: &Config, previous: &Config, outputs: &[Output], mut verify: F) -> Selection
 where
-    F: FnMut(&str) -> Result<PathBuf>,
+    F: FnMut(&str) -> Result<VerifiedProject>,
 {
     let mut selected = Config::default();
     let mut paths = BTreeMap::new();
     let mut fallbacks = Config::default();
+    let mut projects = BTreeMap::new();
+    let mut verified = BTreeMap::new();
     let present = |key: &String| outputs.iter().any(|o| o.identity.as_ref() == Some(key));
     for key in requested.displays.keys().filter(|k| !present(k)) {
         eprintln!("wallpaperengine-start: {key}: not connected");
@@ -454,17 +474,36 @@ where
             .identity
             .as_ref()
             .and_then(|i| previous.displays.get(i));
-        let backup_candidates = [by_identity, previous.outputs.get(connector)];
+        let backup_candidates = [by_identity, previous.get_connector(output)];
         for (index, assignment) in std::iter::once(wanted)
             .chain(backup_candidates.into_iter().flatten())
             .enumerate()
         {
-            if !assignment.properties.is_empty() {
-                eprintln!("wallpaperengine-start: {connector}: property overrides not supported");
-                continue;
-            }
-            match verify(&assignment.wallpaper_id) {
-                Ok(path) => {
+            let project = verified
+                .entry(assignment.wallpaper_id.clone())
+                .or_insert_with(|| {
+                    verify(&assignment.wallpaper_id).map_err(|error| format!("{error:#}"))
+                });
+            let candidate = project
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error}"))
+                .and_then(|project| {
+                    ensure!(
+                        assignment.properties.is_empty() || project.kind == "scene",
+                        "Property overrides require a scene wallpaper."
+                    );
+                    let properties =
+                        properties::normalize(&project.properties, &assignment.properties, true)?;
+                    Ok((
+                        project,
+                        Assignment {
+                            wallpaper_id: assignment.wallpaper_id.clone(),
+                            properties,
+                        },
+                    ))
+                });
+            match candidate {
+                Ok((project, assignment)) => {
                     if index > 0 {
                         eprintln!(
                             "wallpaperengine-start: {connector}: falling back to last safe assignment {}",
@@ -472,8 +511,9 @@ where
                         );
                         fallbacks.insert(output, assignment.clone());
                     }
-                    selected.insert(output, assignment.clone());
-                    paths.insert(connector.clone(), path);
+                    selected.insert(output, assignment);
+                    paths.insert(connector.clone(), project.path.clone());
+                    projects.insert(connector.clone(), project.clone());
                     break;
                 }
                 Err(e) => eprintln!(
@@ -487,6 +527,7 @@ where
         selected,
         paths,
         fallbacks,
+        projects,
     }
 }
 /// Keeps the last-safe entries of displays and connectors absent this launch.
@@ -508,11 +549,160 @@ fn keep_absent(selected: &mut Config, previous: &Config, outputs: &[Output]) {
         }
     }
 }
-fn verify_runnable(id: &str) -> Result<PathBuf> {
-    let path = safety::verify(id)?;
-    library::check_runnable(&path).with_context(|| format!("Workshop {id}"))?;
-    Ok(path)
+#[derive(Clone)]
+pub(crate) struct VerifiedProject {
+    path: PathBuf,
+    pub(crate) kind: String,
+    pub(crate) properties: Arc<serde_json::Value>,
 }
+
+pub(crate) fn verify_runnable(id: &str) -> Result<VerifiedProject> {
+    let path = safety::verify(id)?;
+    let mut project =
+        library::read_project_json(&path).with_context(|| format!("Workshop {id}"))?;
+    if let Some(reason) = library::unsupported_reason(&project) {
+        anyhow::bail!("Workshop {id}: {reason}");
+    }
+    let kind = project["type"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let properties = project
+        .get_mut("general")
+        .and_then(|general| general.get_mut("properties"))
+        .map(serde_json::Value::take)
+        .unwrap_or_default();
+    Ok(VerifiedProject {
+        path,
+        kind,
+        properties: Arc::new(properties),
+    })
+}
+
+#[derive(Debug)]
+struct PropertyPlanError(String);
+
+impl fmt::Display for PropertyPlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PropertyPlanError {}
+
+/// The renderer applies each flag to every project declaring the key. Check
+/// raw key presence even for controls the UI cannot edit.
+fn property_arguments(selection: &Selection, outputs: &[Output]) -> Result<Vec<String>> {
+    let mut flags = BTreeMap::new();
+    for source in outputs {
+        let Some(assignment) = selection.selected.get_exact(source) else {
+            continue;
+        };
+        let raw = &selection.projects[&source.name].properties;
+        for (key, value) in &assignment.properties {
+            if flags.contains_key(key) {
+                continue;
+            }
+            let def = Definition::parse(key, &raw[key])
+                .context("Missing validated property definition")?;
+            let encoded = def.encode(value);
+            for other in outputs.iter().filter(|o| o.name != source.name) {
+                let Some(other_project) = selection.projects.get(&other.name) else {
+                    continue;
+                };
+                let Some(other_value) = other_project.properties.get(key) else {
+                    continue;
+                };
+                if other_value.is_object()
+                    && (other_value["type"].is_null() || other_value["type"] == "group")
+                {
+                    continue;
+                }
+                let compatible = Definition::parse(key, other_value).is_some_and(|other_def| {
+                    let other_assignment = selection
+                        .selected
+                        .get_exact(other)
+                        .expect("selected output");
+                    let effective = other_assignment
+                        .properties
+                        .get(key)
+                        .unwrap_or(&other_def.default);
+                    def.kind.compatible_with(&other_def.kind)
+                        && other_def.encode(effective) == encoded
+                });
+                if !compatible {
+                    return Err(PropertyPlanError(format!(
+                        "Property {key} conflicts between {} and {}. The renderer uses process-wide overrides. Reset the override or use wallpapers with compatible settings.",
+                        source.name, other.name
+                    )).into());
+                }
+            }
+            flags.insert(key, encoded);
+        }
+    }
+    let mut args = Vec::new();
+    for (key, value) in flags {
+        args.extend(["--set-property".into(), format!("{key}={value}")]);
+    }
+    // One cap for the command line and another for the supervisor status, which can
+    // include the selected configuration and a copy of its fallback entries.
+    if args.iter().map(|arg: &String| arg.len() + 1).sum::<usize>() > 64 * 1024 {
+        return Err(PropertyPlanError(
+            "Combined wallpaper property arguments exceed 64 KiB.".into(),
+        )
+        .into());
+    }
+    if serde_json::to_vec(&selection.selected)?.len()
+        + serde_json::to_vec(&selection.fallbacks)?.len()
+        > 224 * 1024
+    {
+        return Err(
+            PropertyPlanError("Combined wallpaper assignments are too large.".into()).into(),
+        );
+    }
+    Ok(args)
+}
+
+pub(crate) fn preflight_properties(
+    requested: &Config,
+    outputs: &[Output],
+    targets: &[Output],
+    assignment: &Assignment,
+    verified: &VerifiedProject,
+) -> Result<()> {
+    let selection = choose(requested, &load_previous(), outputs, |id| {
+        if id == assignment.wallpaper_id {
+            Ok(verified.clone())
+        } else {
+            verify_runnable(id)
+        }
+    });
+    property_arguments(&selection, outputs)?;
+    for target in targets {
+        ensure!(
+            selection.selected.get_exact(target) == Some(assignment)
+                && selection.fallbacks.get_exact(target).is_none(),
+            "Wallpaper properties were rejected for {}. Check that the display is connected and that the wallpaper and files are available.",
+            target.label()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn last_safe_has_properties() -> bool {
+    let Ok(previous) = library::load_config(&previous_path()) else {
+        return false;
+    };
+    previous.has_properties()
+}
+
+fn load_previous() -> Config {
+    library::load_config(&previous_path()).unwrap_or_else(|e| {
+        eprintln!("wallpaperengine-start: cannot load last-safe assignments: {e:#}");
+        Config::default()
+    })
+}
+
 pub(crate) struct LaunchPlan {
     pub args: Vec<String>,
     pub selected: Config,
@@ -523,17 +713,47 @@ pub(crate) struct LaunchPlan {
     outputs: Vec<Output>,
 }
 impl LaunchPlan {
+    fn confirm_expected(&self, expected: &Config) -> Result<()> {
+        for (wanted, selected, fallbacks) in [
+            (
+                &expected.displays,
+                &self.selected.displays,
+                &self.fallbacks.displays,
+            ),
+            (
+                &expected.outputs,
+                &self.selected.outputs,
+                &self.fallbacks.outputs,
+            ),
+        ] {
+            for (key, assignment) in wanted {
+                if selected.get(key) != Some(assignment) || fallbacks.contains_key(key) {
+                    return Err(PropertyPlanError(format!(
+                        "Display {key} changed or its assignment was rejected before the renderer started."
+                    )).into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn targets(&self) -> Vec<Output> {
+        self.outputs
+            .iter()
+            .filter(|output| self.selected.get_exact(output).is_some())
+            .cloned()
+            .collect()
+    }
+
     pub fn record_last_safe(&self) -> Result<()> {
         let mut selected = self.selected.clone();
         keep_absent(&mut selected, &self.previous, &self.outputs);
         library::write_config(&previous_path(), &selected)
     }
 }
-pub(crate) fn plan() -> Result<LaunchPlan> {
-    let previous = library::load_config(&previous_path()).unwrap_or_else(|e| {
-        eprintln!("wallpaperengine-start: cannot load last-safe assignments: {e:#}");
-        Config::default()
-    });
+pub(crate) fn plan(expected: Option<&Config>, launching: bool) -> Result<LaunchPlan> {
+    let previous = load_previous();
     let discovered = crate::backend::discover();
     let requested = if library::config_path().exists() {
         library::load_config(&library::config_path())
@@ -546,6 +766,7 @@ pub(crate) fn plan() -> Result<LaunchPlan> {
         );
         previous.clone()
     });
+    let display_discovery_failed = discovered.is_none();
     let outputs = discovered.unwrap_or_else(|| {
         // Without discovery (no compositor reachable) only connector entries can be placed,
         // as before identities existed; the renderer itself rejects unknown connectors.
@@ -562,15 +783,37 @@ pub(crate) fn plan() -> Result<LaunchPlan> {
             .collect()
     });
     ensure!(!outputs.is_empty(), "no enabled output");
+    let mut selection = choose(&requested, &previous, &outputs, verify_runnable);
+    let property_args = match property_arguments(&selection, &outputs) {
+        Ok(args) => args,
+        Err(error)
+            if expected.is_none() && error.is::<PropertyPlanError>() && !previous.is_empty() =>
+        {
+            let mut fallback = choose(&previous, &Config::default(), &outputs, verify_runnable);
+            if fallback.selected.is_empty() {
+                return Err(error);
+            }
+            fallback.fallbacks = fallback.selected.clone();
+            let args = property_arguments(&fallback, &outputs).map_err(|_| error)?;
+            eprintln!(
+                "wallpaperengine-start: property conflict; using the revalidated last-safe assignments"
+            );
+            selection = fallback;
+            args
+        }
+        Err(error) => return Err(error),
+    };
+    #[cfg(target_os = "linux")]
+    let has_web = selection
+        .projects
+        .values()
+        .any(|p| p.kind.eq_ignore_ascii_case("web"));
     let Selection {
         selected,
         paths,
         fallbacks,
-    } = choose(&requested, &previous, &outputs, verify_runnable);
-    ensure!(
-        !selected.is_empty(),
-        "no reviewed-safe, hash-matching assignment; renderer not started"
-    );
+        ..
+    } = selection;
     let fps = std::env::var("WPE_FPS").unwrap_or("30".into());
     ensure!(
         fps.parse::<u32>().is_ok_and(|n| (1..=1000).contains(&n)),
@@ -587,10 +830,7 @@ pub(crate) fn plan() -> Result<LaunchPlan> {
         "--scaling".into(),
         "fill".into(),
     ];
-    #[cfg(target_os = "linux")]
-    let has_web = paths
-        .values()
-        .any(|path| library::runnable_kind(path).is_ok_and(|kind| kind == "web"));
+
     for (output, path) in paths {
         args.extend([
             "--screen-root".into(),
@@ -601,7 +841,14 @@ pub(crate) fn plan() -> Result<LaunchPlan> {
             "fill".into(),
         ]);
     }
-    Ok(LaunchPlan {
+    args.extend(property_args);
+    if launching && display_discovery_failed && (expected.is_some() || selected.has_properties()) {
+        return Err(PropertyPlanError(
+            "Cannot confirm connected displays for wallpaper properties.".into(),
+        )
+        .into());
+    }
+    let plan = LaunchPlan {
         args,
         selected,
         fallbacks,
@@ -609,10 +856,18 @@ pub(crate) fn plan() -> Result<LaunchPlan> {
         has_web,
         previous,
         outputs,
-    })
+    };
+    if let Some(expected) = expected {
+        plan.confirm_expected(expected)?;
+    }
+    ensure!(
+        !plan.selected.is_empty(),
+        "no reviewed-safe, hash-matching assignment; renderer not started"
+    );
+    Ok(plan)
 }
 pub fn arguments() -> Result<Vec<String>> {
-    Ok(plan()?.args)
+    Ok(plan(None, false)?.args)
 }
 /// Runs the renderer under the make-before-break supervisor (see `supervisor`).
 pub fn launch() -> Result<()> {
@@ -653,9 +908,44 @@ mod tests {
             ..Default::default()
         }
     }
-    fn at(id: &str) -> Result<PathBuf> {
-        Ok(PathBuf::from(format!("/fixture/{id}")))
+    fn at(id: &str) -> Result<VerifiedProject> {
+        Ok(VerifiedProject {
+            path: PathBuf::from(format!("/fixture/{id}")),
+            kind: "scene".into(),
+            properties: Arc::new(serde_json::Value::Null),
+        })
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plans_one_verification_for_shared_wallpapers_and_requires_all_apply_targets() {
+        let first = output("TEST-1", None);
+        let second = output("TEST-2", Some("Display serial"));
+        let outputs = [first.clone(), second.clone()];
+        let mut requested = by_connector("TEST-1", "123");
+        requested.insert(&second, entry("123"));
+        let mut verifications = 0;
+        let selection = choose(&requested, &Config::default(), &outputs, |id| {
+            verifications += 1;
+            at(id)
+        });
+        assert_eq!(verifications, 1);
+        let mut plan = LaunchPlan {
+            args: Vec::new(),
+            selected: selection.selected,
+            fallbacks: selection.fallbacks,
+            has_web: false,
+            previous: Config::default(),
+            outputs: outputs.to_vec(),
+        };
+        assert!(plan.confirm_expected(&requested).is_ok());
+        plan.selected.displays.clear();
+        assert!(
+            plan.confirm_expected(&requested)
+                .unwrap_err()
+                .is::<PropertyPlanError>()
+        );
+    }
+
     const DISPLAY: &str = "Acme Vista AC1";
     #[test]
     fn revalidates_fallback_and_stops_if_both_unsafe() {
@@ -706,6 +996,24 @@ mod tests {
         });
         assert!(selection.paths.is_empty() && selection.selected.is_empty());
     }
+    #[test]
+    fn connector_overrides_do_not_follow_a_new_display_identity() {
+        let displays = [output("DP-6", Some(DISPLAY))];
+        let mut previous = by_connector("DP-6", "123");
+        previous
+            .outputs
+            .get_mut("DP-6")
+            .unwrap()
+            .properties
+            .insert("visible".into(), serde_json::json!(true));
+        let plan = choose(&previous, &Config::default(), &displays, at);
+        assert!(plan.selected.is_empty());
+        let plan = choose(&by_display(DISPLAY, "456"), &previous, &displays, |_| {
+            anyhow::bail!("not reviewed")
+        });
+        assert!(plan.selected.is_empty());
+    }
+
     #[test]
     fn a_rejected_display_backup_still_tries_the_connector_backup() {
         let outputs = [output("DP-6", Some(DISPLAY))];
