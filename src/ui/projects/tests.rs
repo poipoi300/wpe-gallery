@@ -509,3 +509,121 @@ fn replaces_the_selected_file_and_keeps_focus_on_the_path_field(cx: &mut TestApp
     );
     assert!(page.exists());
 }
+
+/// Issue #23: moving focus to any control of the Local projects dialog, by
+/// Tab, Shift+Tab or a button that focuses a new field, scrolls it fully into
+/// view, including rows of the nested project and file lists.
+#[gpui::test]
+fn focus_scrolls_hidden_controls_into_view(cx: &mut TestAppContext) {
+    use gpui::{px, size};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let store = Store::new(scratch.path().join("data"));
+    for index in 0..9 {
+        let draft = store.create_web(&format!("Web {index}")).unwrap();
+        for file in 0..12 {
+            fs::write(draft.folder.join(format!("extra-{file}.txt")), "x").unwrap();
+        }
+    }
+    let env = crate::tests::test_env(scratch.path());
+    let (window, _) = crate::tests::open_gallery(cx, Vec::new(), Vec::new(), None, env);
+    let mut view = gpui::VisualTestContext::from_window(window.into(), cx);
+    view.simulate_resize(size(px(1280.), px(600.)));
+    view.run_until_parked();
+    view.simulate_keystrokes("ctrl-shift-j");
+    view.run_until_parked();
+    let panel = super::OPENED
+        .with(|opened| opened.borrow().clone().and_then(|weak| weak.upgrade()))
+        .unwrap();
+    view.update(|window, cx| panel.update(cx, |this, cx| this.select(Some(0), window, cx)));
+    view.run_until_parked();
+    // A selected file enables the file action buttons.
+    let assets = view.update(|_, cx| {
+        panel.update(cx, |this, cx| {
+            let items = &this.assets.as_ref().unwrap().as_ref().unwrap().items;
+            let index = items.iter().position(|asset| asset.path == "index.html");
+            let count = items.len();
+            this.select_asset(index.unwrap(), cx);
+            count
+        })
+    });
+    view.run_until_parked();
+    let content = view.debug_bounds("local-project-content").unwrap();
+    assert!(
+        content.size.height < px(420.),
+        "the content must scroll at this height: {content:?}"
+    );
+
+    // The button focuses the Editor command field it has just added at the bottom.
+    view.update(|window, cx| panel.update(cx, |this, cx| this.toggle_editor(window, cx)));
+    view.run_until_parked();
+    let (name, field) = view
+        .update(|window, _| crate::ui::focus_scroll::focused_target(window))
+        .unwrap();
+    assert_eq!(name, "projects/field-Editor command");
+    let content = view.debug_bounds("local-project-content").unwrap();
+    assert!(
+        field.top() >= content.top() - px(0.5) && field.bottom() <= content.bottom() + px(0.5),
+        "{field:?} outside {content:?}"
+    );
+
+    view.update(|window, cx| {
+        panel.update(cx, |this, cx| {
+            this.source.update(cx, |input, cx| input.focus(window, cx))
+        })
+    });
+    view.run_until_parked();
+    // Each list row must also be inside its own list's viewport.
+    let mut list_rows = |name: &str, view: &mut gpui::VisualTestContext| {
+        let row = |prefix: &str| {
+            name.strip_prefix(prefix)
+                .is_some_and(|index| index.parse::<usize>().is_ok())
+        };
+        let (list, cap) = if row("projects/project-") {
+            ("local-project-list", px(112.))
+        } else if row("projects/asset-") {
+            ("project-asset-list", px(140.))
+        } else {
+            return None;
+        };
+        let bounds = view.debug_bounds(list).unwrap();
+        assert!(
+            bounds.size.height <= cap + px(0.5),
+            "{list} {bounds:?} exceeds {cap:?}"
+        );
+        Some(bounds)
+    };
+    let presses = 2 * (9 + assets + 20);
+    let mut reached = crate::tests::tab_through_area(
+        &mut view,
+        "tab",
+        "local-project-content",
+        presses,
+        &mut list_rows,
+    );
+    reached.extend(crate::tests::tab_through_area(
+        &mut view,
+        "shift-tab",
+        "local-project-content",
+        presses,
+        &mut list_rows,
+    ));
+    let last_asset = format!("projects/asset-{}", assets - 1);
+    for name in [
+        "projects/field-Local file or project folder",
+        "projects/project-0",
+        "projects/project-8",
+        "projects/field-Title",
+        "projects/asset-0",
+        &last_asset,
+        "projects/asset-actions",
+        "projects/field-File to add or replace with",
+        "projects/editor-toggle",
+        "projects/editor-actions",
+    ] {
+        assert!(
+            reached.iter().any(|reached| reached == name),
+            "Tab never reached {name}: {reached:?}"
+        );
+    }
+}

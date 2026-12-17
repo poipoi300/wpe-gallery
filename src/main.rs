@@ -1615,6 +1615,52 @@ mod tests {
         (window, handle.unwrap())
     }
 
+    /// Issue #23: presses Tab (or `key`) `presses` times and checks that each
+    /// focused control in the scroll area `area` (also its debug selector) is
+    /// fully inside its viewport, and inside any extra bounds `check` returns
+    /// for it. Returns the names of the targets reached.
+    pub(super) fn tab_through_area(
+        view: &mut VisualTestContext,
+        key: &str,
+        area: &'static str,
+        presses: usize,
+        mut check: impl FnMut(&str, &mut VisualTestContext) -> Option<gpui::Bounds<gpui::Pixels>>,
+    ) -> Vec<gpui::SharedString> {
+        use gpui::px;
+        let inside = |inner: gpui::Bounds<gpui::Pixels>, outer: gpui::Bounds<gpui::Pixels>| {
+            inner.top() >= outer.top() - px(0.5) && inner.bottom() <= outer.bottom() + px(0.5)
+        };
+        let mut reached = Vec::new();
+        for _ in 0..presses {
+            view.simulate_keystrokes(key);
+            view.run_until_parked();
+            let (in_area, focused) = view.update(|window, _| {
+                let in_area = window
+                    .context_stack()
+                    .iter()
+                    .any(|context| context.get("focus_area").is_some_and(|name| name == area));
+                (in_area, ui::focus_scroll::focused_target(window))
+            });
+            if !in_area {
+                continue;
+            }
+            let (name, target) =
+                focused.expect("a focused control in the scroll area has no target");
+            let viewport = view.debug_bounds(area).unwrap();
+            assert!(
+                inside(target, viewport),
+                "{name} {target:?} outside {area} {viewport:?}"
+            );
+            if let Some(outer) = check(&name, view) {
+                assert!(inside(target, outer), "{name} {target:?} outside {outer:?}");
+            }
+            if !reached.contains(&name) {
+                reached.push(name);
+            }
+        }
+        reached
+    }
+
     fn mark_all_safe(
         cx: &mut TestAppContext,
         window: WindowHandle<Root>,
@@ -2720,6 +2766,103 @@ mod tests {
                 && !parallax_off.contains("disable_mouse"),
             "{parallax_off}"
         );
+    }
+
+    /// Issue #23: every control Tab reaches in the automation editor's
+    /// scrolling options is scrolled fully into view.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn tab_scrolls_automation_options_into_view(cx: &mut TestAppContext) {
+        use gpui::{px, size};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(tmp.path());
+        let wallpapers: Vec<String> = (0..12).map(|id| format!("\"{}\"", 2000 + id)).collect();
+        std::fs::write(
+            env.assignments_path.with_file_name("playlists.json"),
+            format!(
+                r#"{{"playlists": {{"Long": {{"wallpapers": [{}], "interval_seconds": 300, "shuffled": false, "synchronized": false}}}}, "selected_playlist": "Long", "schedules": {{}}, "applications": {{}}, "shortcut_profile": null}}"#,
+                wallpapers.join(", ")
+            ),
+        )
+        .unwrap();
+        let (window, _) = open_gallery(cx, vec![wallpaper("1001")], Vec::new(), Some(0), env);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        // Narrow and short: wrapping field rows are taller than the options area.
+        view.simulate_resize(size(px(700.), px(480.)));
+        cx.run_until_parked();
+        view.simulate_keystrokes("ctrl-shift-l");
+        cx.run_until_parked();
+        let area = view.debug_bounds("automation-options").unwrap();
+        assert!(
+            area.size.height < px(120.),
+            "the options must scroll: {area:?}"
+        );
+        let mut checked = tab_through_area(&mut view, "tab", "automation-options", 80, |_, _| None);
+        checked.extend(tab_through_area(
+            &mut view,
+            "shift-tab",
+            "automation-options",
+            80,
+            |_, _| None,
+        ));
+        for name in [
+            "automation/field-Playlist to rotate",
+            "automation/field-Display targets",
+            "automation/playlist-11",
+        ] {
+            assert!(
+                checked.iter().any(|checked| checked == name),
+                "Tab never reached {name}: {checked:?}"
+            );
+        }
+    }
+
+    /// Issue #23: Tab scrolls a playback option below the fold into view,
+    /// and wrapping around scrolls the first option back into view.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn tab_scrolls_playback_options_into_view(cx: &mut TestAppContext) {
+        use gpui::{px, size};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (window, _) = open_gallery(
+            cx,
+            vec![wallpaper("1001")],
+            Vec::new(),
+            Some(0),
+            test_env(tmp.path()),
+        );
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.simulate_resize(size(px(820.), px(560.)));
+        cx.run_until_parked();
+        view.simulate_keystrokes("ctrl-shift-p");
+        cx.run_until_parked();
+        let area = view.debug_bounds("playback-options").unwrap();
+        let below = view.debug_bounds("row-Audio processing").unwrap();
+        assert!(
+            below.bottom() > area.bottom(),
+            "{below:?} starts in {area:?}"
+        );
+        // Forward past the last option and around to the first, then back.
+        let mut reached = tab_through_area(&mut view, "tab", "playback-options", 40, |_, _| None);
+        reached.extend(tab_through_area(
+            &mut view,
+            "shift-tab",
+            "playback-options",
+            40,
+            |_, _| None,
+        ));
+        for name in [
+            "playback/Frame limit (FPS)",
+            "playback/Ignore fullscreen apps",
+            "playback/Audio processing",
+        ] {
+            assert!(
+                reached.iter().any(|reached| reached == name),
+                "Tab never reached {name}: {reached:?}"
+            );
+        }
     }
 
     #[gpui::test]

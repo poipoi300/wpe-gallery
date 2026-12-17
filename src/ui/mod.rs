@@ -2,6 +2,7 @@
 mod audio;
 mod automation;
 mod dialogs;
+pub(crate) mod focus_scroll;
 mod header;
 mod inspector;
 mod playback;

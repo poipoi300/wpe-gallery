@@ -1,5 +1,9 @@
 use super::dialogs::tab_within;
-use super::{PEARL, WARN_FG, muted};
+use super::{
+    PEARL, WARN_FG,
+    focus_scroll::{FocusScroll, FocusTarget},
+    muted,
+};
 use crate::Gallery;
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -10,7 +14,6 @@ use gpui_component::{
     h_flex,
     input::{Input, InputState},
     label::Label,
-    scroll::ScrollableElement as _,
     v_flex,
 };
 use std::{cell::RefCell, rc::Rc};
@@ -18,6 +21,7 @@ use wpe_gallery::renderer::playback::{Settings, VideoDecoding, parse_ignored_app
 
 fn row(title: &'static str, hint: &'static str, control: impl IntoElement) -> Div {
     h_flex()
+        .debug_selector(move || format!("row-{title}"))
         .justify_between()
         .gap_4()
         .child(
@@ -29,6 +33,7 @@ fn row(title: &'static str, hint: &'static str, control: impl IntoElement) -> Di
                 .child(muted(hint).text_xs()),
         )
         .child(control)
+        .focus_target(format!("playback/{title}"))
 }
 
 fn choice<T: Copy + PartialEq + 'static>(
@@ -146,6 +151,7 @@ impl Gallery {
         };
 
         let draft = Rc::new(RefCell::new(original.clone()));
+        let scroll = FocusScroll::new("playback-options");
         let error = Rc::new(RefCell::new(None::<String>));
         let support = Rc::new(RefCell::new(None));
         let probe_state = support.clone();
@@ -181,6 +187,7 @@ impl Gallery {
             window,
             cx,
             move |dialog, window, cx| {
+                scroll.follow(window, cx);
                 let probe = support.borrow();
                 let ready = probe.is_some();
                 let capabilities = probe
@@ -277,7 +284,8 @@ impl Gallery {
                             .debug_selector(|| "playback-ignore-input".into())
                             .child(Input::new(&ignored).small().disabled(!ignore_enabled)),
                     ),
-                );
+                )
+                .focus_target("playback/Ignore fullscreen apps");
                 let particles_field = row(
                     "Scene particles",
                     hint(
@@ -354,7 +362,8 @@ impl Gallery {
                         capabilities.automute && audible,
                     ),
                 );
-                let audio_field = row(
+                // The key context goes on a wrapper: the row's own is its focus target.
+                let audio_field = div().key_context("PlaybackAudioProcessing").child(row(
                     "Audio processing",
                     hint(
                         capabilities.audio_processing,
@@ -367,12 +376,11 @@ impl Gallery {
                         |s| &mut s.disable_audio_processing,
                         capabilities.audio_processing,
                     ),
-                )
-                .key_context("PlaybackAudioProcessing");
+                ));
                 #[cfg(target_os = "linux")]
                 let live_field = {
                     let probe = audio_probe.clone();
-                    row(
+                    div().key_context("PlaybackLiveAudio").child(row(
                         "Live audio",
                         "See whether the wallpaper is playing sound, and why not.",
                         Button::new("playback-live-audio")
@@ -381,8 +389,7 @@ impl Gallery {
                             .on_click(move |_, window, cx| {
                                 super::audio::open_live_audio(probe.clone(), window, cx)
                             }),
-                    )
-                    .key_context("PlaybackLiveAudio")
+                    ))
                 };
                 #[cfg(not(target_os = "linux"))]
                 let live_field = div();
@@ -433,10 +440,8 @@ impl Gallery {
                         .child(muted("For all displays, on the next Apply or renderer start."))
                         .when_some(probe_status, |body, message| body.child(muted(message)))
                         .child(
-                            v_flex().id("playback-options").gap_3()
+                            scroll.area("playback-options", v_flex().gap_3()
                                 .when(compact, |options| options.gap_2())
-                                .max_h(if compact { height - px(280.) - status_space } else { height * 0.72 - px(135.) - status_space })
-                                .overflow_y_scrollbar()
                                 .child(fps_field)
                                 .child(decoding_field)
                                 .child(particles_field)
@@ -447,7 +452,9 @@ impl Gallery {
                                 .child(Divider::horizontal())
                                 .child(volume_field)
                                 .child(automute_field)
-                                .child(audio_field),
+                                .child(audio_field))
+                                .debug_selector(|| "playback-options".into())
+                                .max_h(if compact { height - px(280.) - status_space } else { height * 0.72 - px(135.) - status_space }),
                         )
                         // Outside the scrolling options so it is always in view.
                         .child(live_field)

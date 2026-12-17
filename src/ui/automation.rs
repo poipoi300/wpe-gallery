@@ -1,4 +1,9 @@
-use super::{WARN_FG, dialogs::tab_within, muted};
+use super::{
+    WARN_FG,
+    dialogs::tab_within,
+    focus_scroll::{FocusScroll, FocusTarget},
+    muted,
+};
 use crate::{Gallery, gallery_automation::niri_socket};
 use anyhow::{Context as _, Result, ensure};
 use gpui::{prelude::*, *};
@@ -10,7 +15,6 @@ use gpui_component::{
     input::{Input, InputState},
     label::Label,
     menu::{DropdownMenu, PopupMenuItem},
-    scroll::ScrollableElement,
     v_flex,
 };
 use wpe_gallery::{
@@ -47,6 +51,8 @@ struct Editor {
     tab: Tab,
     message: Option<Result<(), String>>,
     _keys: Option<Subscription>,
+    /// Keeps the focused control in view.
+    scroll: FocusScroll,
 }
 
 fn field(label: &'static str, content: impl IntoElement) -> Div {
@@ -55,6 +61,8 @@ fn field(label: &'static str, content: impl IntoElement) -> Div {
         .min_w_0()
         .child(muted(label))
         .child(content)
+        // Fields share wrapping rows that can be taller than the options area.
+        .focus_target(format!("automation/field-{label}"))
 }
 
 impl Gallery {
@@ -112,6 +120,7 @@ impl Gallery {
                 tab: Tab::Playlists,
                 message: None,
                 _keys: None,
+                scroll: FocusScroll::new("automation-options"),
             }
         });
         let content = editor.clone();
@@ -341,7 +350,8 @@ impl Editor {
                             let result = this.add_list(window, cx);
                             this.edit(result, cx);
                         })),
-                ),
+                )
+                .focus_target("automation/playlist-create"),
         );
         let Some(list) = self.draft.playlist() else {
             return content.child(muted(
@@ -399,7 +409,8 @@ impl Editor {
                                 },
                             ),
                         ),
-                    )),
+                    ))
+                    .focus_target("automation/playlist-settings"),
             )
             .child(
                 muted(if list.synchronized {
@@ -441,7 +452,8 @@ impl Editor {
                                 }
                                 this.set_playlist(None, window, cx);
                             })),
-                    ),
+                    )
+                    .focus_target("automation/playlist-actions"),
             )
             .when(selected.is_none(), |body| {
                 body.child(muted("Select a wallpaper in the gallery to add it.").text_xs())
@@ -492,7 +504,8 @@ impl Editor {
                                 }
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .focus_target(format!("automation/playlist-{index}")),
             );
         }
         content
@@ -514,7 +527,7 @@ impl Editor {
                             Ok(())
                         })();
                         this.edit(result, cx);
-                    }))));
+                    }))).focus_target("automation/schedule-add"));
         for (&minute, profile) in &self.draft.schedules {
             content = content.child(
                 h_flex()
@@ -533,7 +546,8 @@ impl Editor {
                                 this.draft.schedules.remove(&minute);
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .focus_target(format!("automation/schedule-{minute}")),
             );
         }
         content
@@ -561,7 +575,7 @@ impl Editor {
                             Ok(())
                         })();
                         this.edit(result, cx);
-                    }))));
+                    }))).focus_target("automation/rule-add"));
         for (index, (app, profile)) in self.draft.applications.iter().enumerate() {
             let app = app.clone();
             content = content.child(
@@ -589,7 +603,8 @@ impl Editor {
                                 this.draft.applications.remove(&app);
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .focus_target(format!("automation/rule-{index}")),
             );
         }
         content
@@ -598,6 +613,7 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.scroll.follow(window, cx);
         let (running, status) = self
             .gallery
             .upgrade()
@@ -635,12 +651,11 @@ impl Render for Editor {
             ))
             .child(h_flex().gap_1().flex_wrap().children(tabs))
             .child(
-                v_flex()
-                    .id("automation-options")
+                self.scroll
+                    .area("automation-options", controls)
+                    .debug_selector(|| "automation-options".into())
                     .pr_2()
-                    .max_h((window.viewport_size().height - px(410.)).clamp(px(100.), px(420.)))
-                    .overflow_y_scrollbar()
-                    .child(controls),
+                    .max_h((window.viewport_size().height - px(410.)).clamp(px(100.), px(420.))),
             )
             .child(Divider::horizontal())
             .child(

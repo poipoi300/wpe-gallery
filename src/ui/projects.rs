@@ -1,4 +1,9 @@
-use super::{PEARL, WARN_FG, dialogs::tab_within, muted, section};
+use super::{
+    PEARL, WARN_FG,
+    dialogs::tab_within,
+    focus_scroll::{FocusScroll, FocusTarget},
+    muted, section,
+};
 use crate::{Gallery, preferences::Preferences};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -58,6 +63,10 @@ struct Projects {
     detail: String,
     failed: bool,
     exported: Option<PathBuf>,
+    /// Scroll areas that keep the focused control in view.
+    content_scroll: FocusScroll,
+    list_scroll: FocusScroll,
+    asset_scroll: FocusScroll,
 }
 
 impl Projects {
@@ -124,6 +133,9 @@ impl Projects {
             detail: String::new(),
             failed: false,
             exported: None,
+            content_scroll: FocusScroll::new("local-project-content"),
+            list_scroll: FocusScroll::new("local-project-list"),
+            asset_scroll: FocusScroll::new("project-asset-list"),
         }
     }
 
@@ -686,9 +698,11 @@ fn project_button(id: impl Into<ElementId>) -> Button {
 
 fn field(label: &'static str, input: Input) -> Div {
     v_flex()
+        .debug_selector(move || format!("field-{label}"))
         .gap_1()
         .child(Label::new(label).text_sm().font_medium())
         .child(input)
+        .focus_target(format!("projects/field-{label}"))
 }
 
 fn human_size(bytes: u64) -> String {
@@ -744,14 +758,17 @@ impl Projects {
         let unreferenced = assets.unreferenced.as_deref().unwrap_or_default();
         let rows = assets.items.iter().enumerate().map(|(index, asset)| {
             let label = asset_label(asset, unreferenced.contains(&asset.path));
-            project_button(("project-asset", index))
+            let button = project_button(("project-asset", index))
                 .label(label)
                 .w_full()
                 .justify_start()
                 .selected(self.asset == Some(index))
                 .when(self.asset == Some(index), |button| button.primary())
                 .disabled(self.busy)
-                .on_click(cx.listener(move |this, _, _, cx| this.select_asset(index, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.select_asset(index, cx)));
+            div()
+                .child(button)
+                .focus_target(format!("projects/asset-{index}"))
         });
         body = body
             .child(section("FILES"))
@@ -761,10 +778,13 @@ impl Projects {
             .when(!assets.items.is_empty(), |body| {
                 body.child(
                     div()
-                        .id("project-asset-list")
-                        .max_h(px(140.))
-                        .overflow_y_scrollbar()
-                        .child(v_flex().gap_1().children(rows)),
+                        .child(
+                            self.asset_scroll
+                                .area("project-asset-list", v_flex().gap_1().children(rows))
+                                .debug_selector(|| "project-asset-list".into())
+                                .max_h(px(140.)),
+                        )
+                        .focus_target("projects/asset-list"),
                 )
             })
             .children(assets.missing.iter().map(|missing| {
@@ -818,7 +838,8 @@ impl Projects {
                                 cx.listener(|this, _, window, cx| this.cancel_remove(window, cx)),
                             ),
                     )
-                }),
+                })
+                .focus_target("projects/asset-actions"),
         )
         .child(field(
             "File to add or replace with",
@@ -841,7 +862,8 @@ impl Projects {
                         .on_click(
                             cx.listener(|this, _, window, cx| this.replace_asset(window, cx)),
                         ),
-                ),
+                )
+                .focus_target("projects/asset-changes"),
         )
     }
 
@@ -856,7 +878,10 @@ impl Projects {
             .ghost()
             .disabled(self.busy)
             .on_click(cx.listener(|this, _, window, cx| this.toggle_editor(window, cx)));
-        v_flex().gap_2().child(h_flex().child(toggle)).when(self.editor_open, |body| {
+        v_flex()
+            .gap_2()
+            .child(h_flex().child(toggle).focus_target("projects/editor-toggle"))
+            .when(self.editor_open, |body| {
             body.child(field("Editor command", Input::new(&self.editor).disabled(self.busy)))
                 .child(muted("The file or folder is added as the last argument. No shell is used: quote arguments with spaces, and $HOME or ~ stay as written. xdg-open uses your desktop's default app for each file type.").text_xs())
                 .child(
@@ -877,7 +902,8 @@ impl Projects {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.save_editor(true, window, cx)
                                 })),
-                        ),
+                        )
+                        .focus_target("projects/editor-actions"),
                 )
         })
     }
@@ -885,6 +911,9 @@ impl Projects {
 
 impl Render for Projects {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for scroll in [&self.content_scroll, &self.list_scroll, &self.asset_scroll] {
+            scroll.follow(window, cx);
+        }
         let dirty = self.dirty(cx);
         let add_disabled = self.busy
             || dirty
@@ -901,7 +930,7 @@ impl Render for Projects {
                         .to_string_lossy()
                         .into_owned()
                 });
-            project_button(("local-project", index))
+            let button = project_button(("local-project", index))
                 .label(title)
                 .w_full()
                 .justify_start()
@@ -910,7 +939,10 @@ impl Render for Projects {
                 .disabled(action_disabled)
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.select(Some(index), window, cx)),
-                )
+                );
+            div()
+                .child(button)
+                .focus_target(format!("projects/project-{index}"))
         });
         let mut detail = v_flex().gap_2();
         if let Some(index) = self.selected {
@@ -939,7 +971,8 @@ impl Render for Projects {
                                 .tooltip(format!("Open with {}", self.editor_command))
                                 .disabled(self.busy || self.launching || row.is_err())
                                 .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
-                        ),
+                        )
+                        .focus_target("projects/folder-actions"),
                 )
                 .child(muted(folder.display().to_string()).text_xs());
             match row {
@@ -973,11 +1006,7 @@ impl Render for Projects {
         let footer_space =
             180. + 60. * f32::from(status_lines.min(1)) + if has_draft { 36. } else { 0. };
         v_flex().gap_3()
-            .child(div().id("local-project-content")
-                .pr_2()
-                .max_h((window.viewport_size().height - px(footer_space)).max(px(180.)))
-                .overflow_y_scrollbar()
-                .child(v_flex().gap_3()
+            .child(self.content_scroll.area("local-project-content", v_flex().gap_3()
                     .child(muted("Drafts are stored outside the installed library. Open them in your own tools to edit their files."))
                     .child(field("Local file or project folder", Input::new(&self.source).disabled(self.busy)))
                     .child(h_flex().flex_wrap().gap_2()
@@ -992,15 +1021,21 @@ impl Render for Projects {
                             .on_click(cx.listener(|this, _, window, cx| this.create_web(window, cx))))
                         .child(project_button("reload-projects").label("Refresh from disk")
                             .disabled(action_disabled)
-                            .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)))))
+                            .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))))
+                        .focus_target("projects/add-actions"))
                     .child(Divider::horizontal())
                     .when(self.store.is_some() && self.rows.is_empty() && !self.busy, |body| body.child(muted("No local projects yet.")))
-                    .when(!self.rows.is_empty(), |body| body.child(div().id("local-project-list")
-                        .max_h(px(112.)).overflow_y_scrollbar().child(v_flex().gap_1().children(rows)))
+                    .when(!self.rows.is_empty(), |body| body.child(div()
+                        .child(self.list_scroll.area("local-project-list", v_flex().gap_1().children(rows))
+                                .debug_selector(|| "local-project-list".into()).max_h(px(112.)))
+                        .focus_target("projects/project-list"))
                         .child(detail))
                     .when(dirty, |body| body.child(muted("Save or discard edits before switching projects, changing files, validating or exporting. Closing discards edits.").text_xs()))
                     .child(Divider::horizontal())
-                    .child(self.render_editor(cx))))
+                    .child(self.render_editor(cx)))
+                .debug_selector(|| "local-project-content".into())
+                .pr_2()
+                .max_h((window.viewport_size().height - px(footer_space)).max(px(180.))))
             .when(has_draft, |panel| panel.child(h_flex().flex_wrap().gap_2()
                 .child(project_button("save-project").label("Save metadata").primary()
                     .disabled(self.busy || !dirty)
