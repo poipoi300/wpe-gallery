@@ -1,11 +1,28 @@
-use crate::backend::Output;
+use crate::{
+    backend::Output,
+    browse::SearchMeta,
+    media::{self, Resolution},
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
-    fs,
+    collections::{BTreeMap, HashSet},
+    fmt, fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Skipped {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+impl fmt::Display for Skipped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.reason)
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Wallpaper {
@@ -19,6 +36,16 @@ pub struct Wallpaper {
     pub description: String,
     pub properties: serde_json::Value,
     pub preview: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_rating: Option<String>,
+    pub resolution: Resolution,
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added: Option<i64>,
+    #[serde(skip)]
+    pub meta: SearchMeta,
 }
 pub fn libraries() -> Vec<PathBuf> {
     let home = directories::BaseDirs::new()
@@ -81,30 +108,98 @@ pub fn vdf_paths(text: &str) -> Vec<String> {
         .map(|t| t[1].clone())
         .collect()
 }
-pub fn scan() -> (Vec<Wallpaper>, Vec<String>) {
-    let mut items = BTreeMap::new();
+pub fn scan() -> (Vec<Wallpaper>, Vec<Skipped>) {
+    let cancel = AtomicBool::new(false);
+    scan_with_cancel(&cancel)
+}
+
+pub fn scan_with_cancel(cancel: &AtomicBool) -> (Vec<Wallpaper>, Vec<Skipped>) {
+    scan_roots_with_cancel(&libraries(), cancel)
+}
+
+pub fn scan_roots_with_cancel(
+    roots: &[PathBuf],
+    cancel: &AtomicBool,
+) -> (Vec<Wallpaper>, Vec<Skipped>) {
+    let mut paths = Vec::new();
     let mut warnings = Vec::new();
-    for root in libraries() {
+    for root in roots {
+        if cancel.load(Ordering::Relaxed) {
+            return (Vec::new(), Vec::new());
+        }
         let folder = root.join("steamapps/workshop/content/431960");
-        let Ok(entries) = fs::read_dir(&folder) else {
-            continue;
-        };
-        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
-        for path in paths {
-            match read(&path) {
-                Ok(item) => {
-                    items.entry(item.id.clone()).or_insert(item);
-                }
-                Err(e) => warnings.push(format!("{}: {e}", path.display())),
+        let entries = match fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                warnings.push(Skipped {
+                    path: folder,
+                    reason: format!("cannot read workshop directory: {e}"),
+                });
+                continue;
             }
+        };
+        let mut root_paths = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(e) => root_paths.push(e.path()),
+                Err(e) => warnings.push(Skipped {
+                    path: folder.clone(),
+                    reason: format!("cannot read directory entry: {e}"),
+                }),
+            }
+        }
+        root_paths.sort();
+        paths.extend(root_paths);
+    }
+
+    let mut results: Vec<Option<Result<Wallpaper>>> = (0..paths.len()).map(|_| None).collect();
+    crate::safety::parallel_map(
+        &paths,
+        |path| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(anyhow::anyhow!("cancelled"));
+            }
+            read(path)
+        },
+        |index, result| {
+            results[index] = Some(result);
+            !cancel.load(Ordering::Relaxed)
+        },
+    );
+    if cancel.load(Ordering::Relaxed) {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut items: BTreeMap<String, Wallpaper> = BTreeMap::new();
+    for (path, result) in paths.into_iter().zip(results) {
+        let Some(result) = result else { continue };
+        match result {
+            Ok(item) => {
+                if let Some(existing) = items.get(&item.id) {
+                    warnings.push(Skipped {
+                        path,
+                        reason: format!(
+                            "duplicate Workshop ID {} (already loaded from {})",
+                            item.id,
+                            existing.directory.display()
+                        ),
+                    });
+                } else {
+                    items.insert(item.id.clone(), item);
+                }
+            }
+            Err(e) => warnings.push(Skipped {
+                path,
+                reason: format!("{e:#}"),
+            }),
         }
     }
     let mut items: Vec<_> = items.into_values().collect();
     items.sort_by(|a, b| {
-        a.title
-            .to_lowercase()
-            .cmp(&b.title.to_lowercase())
+        a.meta
+            .title_lower
+            .cmp(&b.meta.title_lower)
             .then(a.id.cmp(&b.id))
     });
     (items, warnings)
@@ -173,7 +268,22 @@ pub fn check_runnable(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn canonical_content_rating(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(match trimmed.to_ascii_lowercase().as_str() {
+        "everyone" => "Everyone".into(),
+        "questionable" => "Questionable".into(),
+        "mature" => "Mature".into(),
+        _ => trimmed.to_owned(),
+    })
+}
+
 fn read(path: &Path) -> Result<Wallpaper> {
+    let root_meta = fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        !root_meta.file_type().is_symlink() && root_meta.is_dir(),
+        "item path must be a real directory"
+    );
     let id = path
         .file_name()
         .unwrap_or_default()
@@ -185,7 +295,7 @@ fn read(path: &Path) -> Result<Wallpaper> {
     );
     let v = read_project_json(path)?;
     let unsupported = unsupported_reason(&v);
-    let kind = v["type"]
+    let kind: String = v["type"]
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or(
@@ -208,23 +318,48 @@ fn read(path: &Path) -> Result<Wallpaper> {
             .into_iter()
             .find_map(contained)
     });
+    let title: String = v["title"].as_str().unwrap_or(&id).into();
+    let description: String = v["description"].as_str().unwrap_or("").into();
+    let mut seen_tags = HashSet::new();
+    let tags: Vec<String> = v["tags"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .filter(|t| seen_tags.insert((*t).to_owned()))
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let content_rating = canonical_content_rating(v["contentrating"].as_str());
+    let resolution = media::probe_resolution(path, &kind, v["file"].as_str());
+    let stats = media::tree_stats(path);
+    let meta = SearchMeta::build(
+        &title,
+        &description,
+        &kind,
+        &tags,
+        content_rating.as_deref(),
+        resolution,
+    );
     Ok(Wallpaper {
-        title: v["title"].as_str().unwrap_or(&id).into(),
+        title,
         directory: path.to_path_buf(),
         id,
         kind,
         unsupported,
-        tags: v["tags"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        description: v["description"].as_str().unwrap_or("").into(),
+        tags,
+        description,
         properties: v["general"]["properties"].clone(),
         preview,
+        content_rating,
+        resolution,
+        size: stats.size,
+        updated: stats.updated,
+        added: stats.added,
+        meta,
     })
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -650,5 +785,83 @@ mod tests {
         let after = load_config(&p).unwrap();
         assert_eq!(after.displays["Make Model Serial"].wallpaper_id, "333");
         assert_eq!(after.outputs["DP-9"].wallpaper_id, "444");
+    }
+
+    #[test]
+    fn scan_roots_extracts_metadata_deduplicates_tags_and_reports_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let lib1 = d.path().join("lib1");
+        let lib2 = d.path().join("lib2");
+        let w1 = lib1.join("steamapps/workshop/content/431960");
+        let w2 = lib2.join("steamapps/workshop/content/431960");
+        fs::create_dir_all(&w1).unwrap();
+        fs::create_dir_all(&w2).unwrap();
+
+        // Valid scene with loose scene.json, duplicate/whitespace tags, lowercase rating
+        let item1 = w1.join("1001");
+        fs::create_dir(&item1).unwrap();
+        fs::write(
+            item1.join("project.json"),
+            r#"{"title":"Nebula","type":"Scene","file":"scene.json","contentrating":"everyone","tags":["Space"," ","Space","Calm"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            item1.join("scene.json"),
+            r#"{"general":{"orthogonalprojection":{"width":3840,"height":2160}}}"#,
+        )
+        .unwrap();
+
+        // Broken folder -> Skipped diagnostic
+        let broken = w1.join("1002");
+        fs::create_dir(&broken).unwrap();
+        fs::write(broken.join("project.json"), b"{bad").unwrap();
+
+        // Symlink item root -> Skipped diagnostic
+        #[cfg(unix)]
+        {
+            let target = d.path().join("real-target");
+            fs::create_dir(&target).unwrap();
+            fs::write(
+                target.join("project.json"),
+                r#"{"title":"Linked","type":"web","file":"index.html"}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&target, w1.join("1003")).unwrap();
+        }
+
+        // Duplicate Workshop ID in second library -> Skipped diagnostic
+        let dup = w2.join("1001");
+        fs::create_dir(&dup).unwrap();
+        fs::write(
+            dup.join("project.json"),
+            r#"{"title":"Duplicate","type":"web","file":"index.html"}"#,
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let (items, skipped) = scan_roots_with_cancel(&[lib1, lib2], &cancel);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "1001");
+        assert_eq!(items[0].tags, vec!["Space", "Calm"]);
+        assert_eq!(items[0].content_rating.as_deref(), Some("Everyone"));
+        assert_eq!(
+            items[0].resolution,
+            Resolution::Fixed {
+                width: 3840,
+                height: 2160
+            }
+        );
+        assert!(items[0].size > 0);
+        assert!(items[0].updated.is_some());
+
+        // Broken + duplicate (+ symlink on unix)
+        assert!(skipped.iter().any(|s| s.path == broken));
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s.path == dup && s.reason.contains("duplicate Workshop ID"))
+        );
+        #[cfg(unix)]
+        assert!(skipped.iter().any(|s| s.path == w1.join("1003")));
     }
 }

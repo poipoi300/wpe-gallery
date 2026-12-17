@@ -1,7 +1,10 @@
 pub const APP_ID: &str = "io.github.poipoi300.wpe-gallery";
 
 pub mod backend;
+pub mod browse;
+pub mod collections;
 pub mod hash_cache;
 pub mod library;
+pub mod media;
 pub mod renderer;
 pub mod safety;

@@ -4,6 +4,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use wpe_gallery::browse::SortKey;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -30,6 +31,8 @@ pub struct Preferences {
     pub thumbnail_size: ThumbnailSize,
     pub artwork_lighting: bool,
     pub sidebar_width: f32,
+    pub sort_key: SortKey,
+    pub sort_descending: bool,
 }
 
 pub const MIN_SIDEBAR: f32 = 268.;
@@ -40,6 +43,8 @@ impl Default for Preferences {
             thumbnail_size: ThumbnailSize::Medium,
             artwork_lighting: true,
             sidebar_width: 344.,
+            sort_key: SortKey::Title,
+            sort_descending: false,
         }
     }
 }
@@ -97,10 +102,17 @@ mod tests {
             thumbnail_size: ThumbnailSize::Large,
             artwork_lighting: false,
             sidebar_width: 416.,
+            sort_key: SortKey::Size,
+            sort_descending: true,
         };
         Preferences::update(&path, |p| p.thumbnail_size = prefs.thumbnail_size).unwrap();
         Preferences::update(&path, |p| p.artwork_lighting = prefs.artwork_lighting).unwrap();
         Preferences::update(&path, |p| p.sidebar_width = prefs.sidebar_width).unwrap();
+        Preferences::update(&path, |p| {
+            p.sort_key = prefs.sort_key;
+            p.sort_descending = prefs.sort_descending;
+        })
+        .unwrap();
         assert_eq!(Preferences::read(&path).unwrap(), prefs);
         fs::write(&path, br#"{"sidebar_width":9999}"#).unwrap();
         assert_eq!(

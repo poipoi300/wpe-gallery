@@ -159,3 +159,39 @@ fn matches_independent_wpe_gallery_content_v1_golden() {
         format!("{:x}", h.finalize())
     );
 }
+
+#[test]
+fn scan_cli_preserves_warning_strings_and_emits_browsing_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let config = temp.path().join("config");
+    let item = fixture_with_project(
+        &home,
+        "1001",
+        br#"{"title":"Ocean","type":"scene","file":"scene.json","contentrating":"Everyone","tags":["Water"]}"#,
+    );
+    fs::write(
+        item.join("scene.json"),
+        br#"{"general":{"orthogonalprojection":{"width":2560,"height":1440}}}"#,
+    )
+    .unwrap();
+    let broken = home
+        .join(".local/share/Steam/steamapps/workshop/content/431960")
+        .join("1002");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(broken.join("project.json"), b"{broken").unwrap();
+
+    let result = run(&home, &config, &["--scan"]);
+    assert!(result.status.success(), "{:?}", result);
+    let payload: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let wallpapers = payload["wallpapers"].as_array().unwrap();
+    assert_eq!(wallpapers.len(), 1);
+    assert_eq!(wallpapers[0]["content_rating"], "Everyone");
+    assert_eq!(wallpapers[0]["resolution"]["kind"], "fixed");
+    assert_eq!(wallpapers[0]["resolution"]["width"], 2560);
+    assert_eq!(wallpapers[0]["resolution"]["height"], 1440);
+    assert!(wallpapers[0]["size"].as_u64().unwrap() > 0);
+    let warnings = payload["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].as_str().unwrap().contains("1002"));
+}
