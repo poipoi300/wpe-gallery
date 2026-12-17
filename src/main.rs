@@ -1562,6 +1562,9 @@ mod tests {
                     volume: true,
                     audio_processing: true,
                     screen_span: true,
+                    ignore_app: true,
+                    automute: true,
+                    hwdec: true,
                 })
             }),
         }
@@ -2463,6 +2466,40 @@ mod tests {
             assert!(!window.has_active_dialog(cx));
             assert_eq!(window.focused(cx), previous_focus);
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn playback_ignore_list_spans_the_dialog(cx: &mut TestAppContext) {
+        use gpui::{px, size};
+
+        let tmp = tempfile::tempdir().unwrap();
+        for keep_playing in [true, false] {
+            std::fs::write(
+                tmp.path().join("playback.json"),
+                format!(r#"{{"version":2,"keep_playing_fullscreen":{keep_playing}}}"#),
+            )
+            .unwrap();
+            let (window, _) = open_gallery(
+                cx,
+                vec![wallpaper("1001")],
+                Vec::new(),
+                Some(0),
+                test_env(tmp.path()),
+            );
+            let mut view = VisualTestContext::from_window(window.into(), cx);
+            view.simulate_resize(size(px(1280.), px(800.)));
+            cx.run_until_parked();
+            view.simulate_keystrokes("ctrl-shift-p");
+            cx.run_until_parked();
+            view.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let bounds = view.debug_bounds("playback-ignore-input").unwrap();
+            assert!(
+                bounds.size.width > px(400.),
+                "keep playing {keep_playing}: {bounds:?}"
+            );
+        }
     }
 
     #[gpui::test]

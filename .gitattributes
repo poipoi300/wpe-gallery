@@ -1,0 +1,2 @@
+# Verbatim renderer output, including its trailing spaces.
+src/renderer/fixtures/help-*.txt -whitespace

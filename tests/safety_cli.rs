@@ -111,6 +111,63 @@ fn launcher_requires_review_rechecks_fallback_and_passes_verified_paths() {
     assert!(!run(&home, &config, &["--renderer-args"]).status.success());
 }
 #[test]
+fn launcher_proposes_saved_playback_rules_and_ignores_hostile_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let config = temp.path().join("config");
+    let one = fixture(&home, "1001");
+    let whitelist = config.join("wpe-gallery/whitelist.json");
+    fs::create_dir_all(whitelist.parent().unwrap()).unwrap();
+    let hash = wpe_gallery::safety::content_hash(&one).unwrap();
+    fs::write(
+        &whitelist,
+        json!({"1001":{"verdict":"safe","reviewed":"2026-12-17","reviewer":"synthetic test","notes":"","content_hash":hash}})
+            .to_string(),
+    )
+    .unwrap();
+    let playback = config.join("linux-wallpaperengine/playback.json");
+    fs::create_dir_all(playback.parent().unwrap()).unwrap();
+    fs::write(
+        &playback,
+        br#"{"version":2,"volume":40,"keep_sound_with_other_audio":true,
+            "ignored_fullscreen_apps":["mpv","steam_app_"],"video_decoding":"software"}"#,
+    )
+    .unwrap();
+    let result = run(&home, &config, &["--renderer-args"]);
+    assert!(result.status.success(), "{result:?}");
+    let args: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
+    let ignored: Vec<_> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--fullscreen-pause-ignore-appid")
+        .map(|pair| pair[1].as_str())
+        .collect();
+    assert_eq!(ignored, [wpe_gallery::APP_ID, "mpv", "steam_app_"]);
+    assert!(args.contains(&"--noautomute".into()));
+    assert!(args.windows(2).any(|pair| pair == ["--hwdec", "no"]));
+
+    // A hand-edited entry that the renderer would parse as an option.
+    fs::write(
+        &playback,
+        br#"{"version":2,"ignored_fullscreen_apps":["--screen-root"]}"#,
+    )
+    .unwrap();
+    let result = run(&home, &config, &["--renderer-args"]);
+    assert!(result.status.success(), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("using defaults"), "{stderr}");
+    let args: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
+    let ignored: Vec<_> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--fullscreen-pause-ignore-appid")
+        .map(|pair| pair[1].as_str())
+        .collect();
+    assert_eq!(ignored, [wpe_gallery::APP_ID], "{args:?}");
+    assert_eq!(
+        fs::read(&playback).unwrap(),
+        br#"{"version":2,"ignored_fullscreen_apps":["--screen-root"]}"#
+    );
+}
+#[test]
 fn extra_review_metadata_does_not_relax_required_fields() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("whitelist.json");
