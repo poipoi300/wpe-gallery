@@ -9,9 +9,11 @@ preview and metadata, select an output, and apply it via linux-wallpaperengine.
 Use GPUI Kit components for the display menu, wallpaper library and persistent
 right-hand inspector. The matte black glass surfaces pick up light from each preview.
 Discover Steam libraries rather than assuming a library location. Preserve renderer
-FPS and pause configuration. Preview work must be bounded and idle work minimal.
+FPS and pause defaults. Expose verified renderer startup options and report their
+availability. Preview work must be bounded and idle work minimal.
 ## Stack
 Rust, GPUI, systemd user service, linux-wallpaperengine. MIT licensed.
 ## Scope
-Local installed wallpapers only in v1. Subscription, editing, scheduling, and
-performance controls are tracked as future issues. No Steam account integration.
+Local installed wallpapers only in v1. Playback settings apply to the shared
+renderer at startup. Subscription, editing, scheduling, and additional playback
+policies are tracked as future issues. No Steam account integration.

@@ -182,3 +182,35 @@ settings.
 - No Steam data, user audio devices or live wallpaper services were used.
   The renderer provides shared readiness, so independently applied values for
   different displays remain contingent on upstream support.
+
+## Issue #6 playback and preview motion
+
+- A GPUI regression injects the result of a selected GIF decode into an inactive
+  window. The base advanced the GIF. The candidate holds the frame with no
+  timer, starts once the visible window is active, and holds the new frame on
+  deactivation.
+- Synthetic three-frame GIF, headless Sway, 1280×800 at 60 Hz. In a three-second
+  trace sample the visible GIF advanced 14 times. There were zero advances
+  when hidden, fully scrolled out of the inspector, or disabled by preference.
+  The frame resumed advancing after switching back and after scrolling back.
+  With lighting off, a wide GIF also stopped when its image was clipped but its
+  preview padding remained visible. That case advanced 5, 0 and 5 frames across
+  three 1.2-second samples before clipping, while clipped and after returning.
+  In a separate three-second sample at default log level, gallery process CPU
+  time with the preview scrolled out fell from 210 ms on the base to 40 ms.
+  These are observations from one private compositor on Radeon `renderD129`.
+- The private GPUI run exercised the settings gear, keyboard focus, Escape and
+  saved motion across relaunch. Enter on the focused Cancel button reproduced an
+  unintended save before the keyboard fix, then dismissed the dialog without
+  saving after the fix. Forward and reverse Tab wrap between the FPS field and
+  Save inside the dialog. Saving 60 FPS, 25% volume, keep-playing,
+  hidden particles and audio processing off left the mock service untouched.
+  Apply used the existing service command stub, and the verified argument
+  preview included all five settings. The dialog was checked at 344 px and
+  268 px inspector widths.
+- Packaged linux-wallpaperengine `r643.a0ddce58-2` advertised the flags in help
+  and accepted the generated arguments in list-properties mode with a
+  synthetic scene and a private D-Bus session. Playback and audio device
+  behavior were not part of the parser-only run. Offline Rust cases cover the
+  original defaults, prior-version renderer help, invalid settings, a failed
+  capability probe and bounded help output.

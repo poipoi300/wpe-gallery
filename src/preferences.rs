@@ -30,6 +30,7 @@ impl ThumbnailSize {
 pub struct Preferences {
     pub thumbnail_size: ThumbnailSize,
     pub artwork_lighting: bool,
+    pub animate_preview: bool,
     pub sidebar_width: f32,
     pub sort_key: SortKey,
     pub sort_descending: bool,
@@ -42,6 +43,7 @@ impl Default for Preferences {
         Self {
             thumbnail_size: ThumbnailSize::Medium,
             artwork_lighting: true,
+            animate_preview: true,
             sidebar_width: 344.,
             sort_key: SortKey::Title,
             sort_descending: false,
@@ -101,12 +103,14 @@ mod tests {
         let prefs = Preferences {
             thumbnail_size: ThumbnailSize::Large,
             artwork_lighting: false,
+            animate_preview: false,
             sidebar_width: 416.,
             sort_key: SortKey::Size,
             sort_descending: true,
         };
         Preferences::update(&path, |p| p.thumbnail_size = prefs.thumbnail_size).unwrap();
         Preferences::update(&path, |p| p.artwork_lighting = prefs.artwork_lighting).unwrap();
+        Preferences::update(&path, |p| p.animate_preview = prefs.animate_preview).unwrap();
         Preferences::update(&path, |p| p.sidebar_width = prefs.sidebar_width).unwrap();
         Preferences::update(&path, |p| {
             p.sort_key = prefs.sort_key;

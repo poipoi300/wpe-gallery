@@ -35,6 +35,7 @@ pub struct Wallpaper {
     pub tags: Vec<String>,
     pub description: String,
     pub properties: serde_json::Value,
+    pub audio_reactive: bool,
     pub preview: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_rating: Option<String>,
@@ -359,6 +360,7 @@ fn read(path: &Path) -> Result<Wallpaper> {
         tags,
         description,
         properties: v["general"]["properties"].clone(),
+        audio_reactive: v["general"]["supportsaudioprocessing"].as_bool() == Some(true),
         preview,
         content_rating,
         resolution,

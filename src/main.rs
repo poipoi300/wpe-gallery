@@ -29,16 +29,19 @@ type ScanFn = dyn Fn(&AtomicBool) -> (Vec<library::Wallpaper>, Vec<library::Skip
 type VerifyFn =
     dyn Fn(Vec<(String, PathBuf)>, futures::channel::mpsc::UnboundedSender<Update>) + Send + Sync;
 type RendererProbeFn = dyn Fn() -> renderer::compat::RendererDiagnostic + Send + Sync;
+type PlaybackProbeFn = dyn Fn() -> anyhow::Result<renderer::playback::Capabilities> + Send + Sync;
 
 #[derive(Clone)]
 struct GalleryEnv {
     collections_path: PathBuf,
     preferences_path: PathBuf,
     properties_path: PathBuf,
+    playback_path: PathBuf,
     assignments_path: PathBuf,
     scanner: Arc<ScanFn>,
     verifier: Arc<VerifyFn>,
     renderer_probe: Arc<RendererProbeFn>,
+    playback_probe: Arc<PlaybackProbeFn>,
 }
 
 impl GalleryEnv {
@@ -47,10 +50,12 @@ impl GalleryEnv {
             collections_path: collections::path(),
             preferences_path: Preferences::path(),
             properties_path: properties::path(),
+            playback_path: renderer::playback::Settings::path(),
             assignments_path: library::config_path(),
             scanner: Arc::new(library::scan_with_cancel),
             verifier: Arc::new(verify_all),
             renderer_probe: Arc::new(renderer::compat::diagnose_default),
+            playback_probe: Arc::new(renderer::playback::Capabilities::probe),
         }
     }
 }
@@ -89,6 +94,8 @@ struct Gallery {
     refreshing: bool,
     large_task: Option<Task<()>>,
     animation: Option<Task<()>>,
+    window_active: bool,
+    preview_visible: bool,
     cache_limit: usize,
     tile_pixels: u32,
     // Tile under the pointer and when it got there (drives the title marquee).
@@ -145,7 +152,9 @@ actions!(
         FocusProperties,
         ClearOrBlurSearch,
         ToggleFavourite,
-        RefreshLibrary
+        RefreshLibrary,
+        TogglePreviewMotion,
+        OpenPlaybackSettings
     ]
 );
 /// Check every item against the whitelist on a few background threads,
@@ -286,6 +295,8 @@ impl Gallery {
             refreshing: false,
             large_task: None,
             animation: None,
+            window_active: window.is_window_active(),
+            preview_visible: false,
             cache_limit: 256,
             tile_pixels: 0,
             hovered: None,
@@ -320,6 +331,14 @@ impl Gallery {
         };
         gallery.recompute_browse_metadata();
         gallery.probe_renderer_compat(cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            this.sync_preview_animation(cx);
+            if this.window_active {
+                this.reload_external_state(cx);
+            }
+        })
+        .detach();
         gallery
     }
 
@@ -944,6 +963,7 @@ impl Gallery {
     }
     fn drop_large(&mut self, cx: &mut Context<Self>) {
         self.animation.take();
+        self.preview_visible = false;
         self.large_frame = 0;
         for frame in self.large.drain(..) {
             frame.release(cx);
@@ -964,7 +984,7 @@ impl Gallery {
                     _ = this.update(cx, |this, cx| {
                         if this.generation == generation {
                             match result {
-                                Ok(frames) => this.animate_large(frames, cx),
+                                Ok(frames) => this.set_large_preview(frames, cx),
                                 Err(e) => this.status = format!("Preview unavailable: {e}"),
                             }
                             cx.notify();
@@ -975,20 +995,45 @@ impl Gallery {
         }
         cx.notify();
     }
-    /// Advance an animated selected preview at its own frame delays, so the
-    /// window repaints at the GIF's rate rather than every display refresh.
-    fn animate_large(&mut self, frames: preview::Frames, cx: &mut Context<Self>) {
+    fn set_large_preview(&mut self, frames: preview::Frames, cx: &mut Context<Self>) {
         self.drop_large(cx);
-        let delays: Vec<_> = frames.iter().map(|frame| frame.delay).collect();
         self.large = frames;
-        if delays.len() < 2 {
+    }
+
+    fn toggle_preview_motion(&mut self, cx: &mut Context<Self>) {
+        let enabled = !self.prefs.animate_preview;
+        if let Err(error) = Preferences::update(&self.env.preferences_path, |prefs| {
+            prefs.animate_preview = enabled;
+        }) {
+            self.status = format!("Cannot save preview motion: {error:#}");
+        } else {
+            self.prefs.animate_preview = enabled;
+            self.sync_preview_animation(cx);
+        }
+        cx.notify();
+    }
+
+    /// While visible and active, repaint at the GIF's own frame delays.
+    fn sync_preview_animation(&mut self, cx: &mut Context<Self>) {
+        if !(self.prefs.animate_preview
+            && self.window_active
+            && self.preview_visible
+            && self.large.len() > 1)
+        {
+            self.animation.take();
             return;
         }
+        if self.animation.is_some() {
+            return;
+        }
+        let delays: Vec<_> = self.large.iter().map(|frame| frame.delay).collect();
+        let first = self.large_frame;
         self.animation = Some(cx.spawn(async move |this, cx| {
-            for index in (0..delays.len()).cycle() {
+            for index in (first..delays.len()).chain((0..delays.len()).cycle()) {
                 cx.background_executor().timer(delays[index]).await;
                 let advanced = this.update(cx, |this, cx| {
                     this.large_frame = (index + 1) % delays.len();
+                    log::trace!("Selected preview frame {}", this.large_frame);
                     cx.notify();
                 });
                 if advanced.is_err() {
@@ -1191,6 +1236,8 @@ fn bind_gallery_keys(cx: &mut App) {
         KeyBinding::new("escape", ClearOrBlurSearch, Some("SearchInput && !Dialog")),
         KeyBinding::new("ctrl-d", ToggleFavourite, gallery_keys),
         KeyBinding::new("ctrl-r", RefreshLibrary, gallery_keys),
+        KeyBinding::new("ctrl-shift-m", TogglePreviewMotion, gallery_keys),
+        KeyBinding::new("ctrl-shift-p", OpenPlaybackSettings, gallery_keys),
         KeyBinding::new("enter", Apply, gallery_keys),
         KeyBinding::new("right", Next, gallery_keys),
         KeyBinding::new("left", Previous, gallery_keys),
@@ -1279,12 +1326,6 @@ fn main() -> anyhow::Result<()> {
                         let mut gallery =
                             Gallery::new(items, warnings, outputs, initial, window, cx);
                         gallery.focus.focus(window);
-                        cx.observe_window_activation(window, |this, window, cx| {
-                            if window.is_window_active() {
-                                this.reload_external_state(cx);
-                            }
-                        })
-                        .detach();
                         gallery.refresh_safety(cx);
                         gallery
                     });
@@ -1334,6 +1375,7 @@ mod tests {
             tags,
             description: description.into(),
             properties: serde_json::Value::Null,
+            audio_reactive: false,
             preview: None,
             content_rating: rating.map(String::from),
             resolution,
@@ -1388,6 +1430,7 @@ mod tests {
             collections_path: dir.join("collections.json"),
             preferences_path: dir.join("preferences.json"),
             properties_path: dir.join("properties.json"),
+            playback_path: dir.join("playback.json"),
             assignments_path: dir.join("assignments.json"),
             scanner: Arc::new(|_| (Vec::new(), Vec::new())),
             // Never touch host whitelist.json, Steam libraries, or ~/.cache/wpe-gallery/hashes.v1.
@@ -1398,6 +1441,15 @@ mod tests {
                 let _ = sender.unbounded_send(Update::Complete);
             }),
             renderer_probe: Arc::new(ok_renderer_diag),
+            playback_probe: Arc::new(|| {
+                Ok(renderer::playback::Capabilities {
+                    fps: true,
+                    fullscreen: true,
+                    particles: true,
+                    volume: true,
+                    audio_processing: true,
+                })
+            }),
         }
     }
 
@@ -1443,6 +1495,60 @@ mod tests {
         }
         sender.unbounded_send(Update::Complete).unwrap();
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn selected_gif_waits_when_its_window_is_inactive(cx: &mut TestAppContext) {
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (window, gallery) = open_gallery(
+            cx,
+            vec![wallpaper("1001")],
+            Vec::new(),
+            Some(0),
+            test_env(tmp.path()),
+        );
+        mark_all_safe(cx, window, &gallery, 1);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.deactivate_window();
+        let delay = Duration::from_millis(100);
+        gallery.update(cx, |gallery, cx| {
+            let image = crate::surface::grain();
+            let frame = crate::preview::PreviewFrame {
+                image: image.clone(),
+                reflection: image,
+                delay,
+            };
+            gallery.set_large_preview(vec![frame.clone(), frame], cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(delay);
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(gallery.read(cx).large_frame, 0);
+            assert!(gallery.read(cx).animation.is_none());
+        });
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        gallery.update(cx, |gallery, cx| {
+            gallery.preview_visible = true;
+            gallery.sync_preview_animation(cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(delay);
+        cx.run_until_parked();
+        cx.read(|cx| assert_eq!(gallery.read(cx).large_frame, 1));
+
+        view.deactivate_window();
+        cx.executor().advance_clock(delay);
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(gallery.read(cx).large_frame, 1);
+            assert!(gallery.read(cx).animation.is_none());
+        });
     }
 
     #[gpui::test]

@@ -115,6 +115,9 @@ impl Gallery {
                 let light_view = view.downgrade();
                 let filter_view = view.downgrade();
                 let reload_view = view.downgrade();
+                let motion_view = view.downgrade();
+                let playback_view = view.downgrade();
+                let popover = cx.weak_entity();
                 v_flex()
                     .w(px(232.))
                     .p_3()
@@ -164,6 +167,46 @@ impl Gallery {
                                 _ = reload_view.update(cx, |this, cx| this.refresh_safety(cx));
                             }),
                     )
+                    .child(Divider::horizontal())
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_2()
+                            .child(Label::new(if gallery.prefs.animate_preview {
+                                "Preview motion on"
+                            } else {
+                                "Preview motion off"
+                            }))
+                            .child(
+                                Button::new("preview-motion")
+                                    .small()
+                                    .compact()
+                                    .label(if gallery.prefs.animate_preview {
+                                        "Pause"
+                                    } else {
+                                        "Resume"
+                                    })
+                                    .tooltip("Toggle preview animation (Ctrl+Shift+M)")
+                                    .on_click(move |_, _, cx| {
+                                        _ = motion_view
+                                            .update(cx, |this, cx| this.toggle_preview_motion(cx));
+                                    }),
+                            ),
+                    )
+                    .when(cfg!(target_os = "linux"), |settings| {
+                        settings.child(
+                            Button::new("playback-settings")
+                                .small()
+                                .label("Wallpaper playback…")
+                                .tooltip("Wallpaper playback settings (Ctrl+Shift+P)")
+                                .on_click(move |_, window, cx| {
+                                    _ = popover.update(cx, |state, cx| state.dismiss(window, cx));
+                                    _ = playback_view.update(cx, |this, cx| {
+                                        this.open_playback_settings(window, cx);
+                                    });
+                                }),
+                        )
+                    })
             })
     }
 
@@ -303,6 +346,9 @@ impl Gallery {
                 .clamp(150., 300.)
         });
         let frame_width = (self.sidebar_width - 40.).max(1.);
+        let gallery = cx.weak_entity();
+        let generation = self.generation;
+        let preview_visible = self.preview_visible;
         let art = v_flex()
             .relative()
             .w_full()
@@ -318,26 +364,63 @@ impl Gallery {
                     let height = width / ratio;
                     let pad_x = width * surface::SPILL_FRACTION;
                     let pad_y = height * surface::SPILL_FRACTION;
-                    s.when(self.prefs.artwork_lighting, |s| {
-                        s.when_some(current, |s, frame| {
-                            s.child(
-                                img(frame.reflection.clone())
-                                    .absolute()
-                                    .left(px((frame_width - width) / 2. - pad_x))
-                                    .top(px((preview_height - height) / 2. - pad_y))
-                                    .w(px(width + 2. * pad_x))
-                                    .h(px(height + 2. * pad_y))
-                                    .object_fit(ObjectFit::Fill),
-                            )
-                        })
-                    })
-                    .child(
-                        img(image)
-                            .id(("selected", self.generation))
+                    let reflection = current.filter(|_| self.prefs.artwork_lighting);
+                    s.child(
+                        div()
+                            .relative()
                             .w(px(width))
                             .h(px(height))
-                            .rounded(px(8.))
-                            .object_fit(ObjectFit::Contain),
+                            .when_some(reflection, |frame, selected| {
+                                frame.child(
+                                    img(selected.reflection.clone())
+                                        .absolute()
+                                        .left(px(-pad_x))
+                                        .top(px(-pad_y))
+                                        .w(px(width + 2. * pad_x))
+                                        .h(px(height + 2. * pad_y))
+                                        .object_fit(ObjectFit::Fill),
+                                )
+                            })
+                            .child(
+                                img(image)
+                                    .id(("selected", generation))
+                                    .size_full()
+                                    .rounded(px(8.))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .when(self.large.len() > 1, |frame| {
+                                let (pad_x, pad_y) = if reflection.is_some() {
+                                    (pad_x, pad_y)
+                                } else {
+                                    (0., 0.)
+                                };
+                                frame.child(
+                                    canvas(
+                                        move |bounds, window, cx| {
+                                            let visible =
+                                                bounds.intersects(&window.content_mask().bounds);
+                                            if visible != preview_visible {
+                                                window.defer(cx, move |_, cx| {
+                                                    _ = gallery.update(cx, |this, cx| {
+                                                        if this.generation == generation
+                                                            && this.large.len() > 1
+                                                        {
+                                                            this.preview_visible = visible;
+                                                            this.sync_preview_animation(cx);
+                                                        }
+                                                    });
+                                                });
+                                            }
+                                        },
+                                        |_, (), _, _| {},
+                                    )
+                                    .absolute()
+                                    .left(px(-pad_x))
+                                    .top(px(-pad_y))
+                                    .w(px(width + 2. * pad_x))
+                                    .h(px(height + 2. * pad_y)),
+                                )
+                            }),
                     )
                 }
                 None => s
@@ -387,6 +470,9 @@ impl Gallery {
         let fields = v_flex()
             .gap_2()
             .child(detail_row("Type", friendly_kind(&item.kind)))
+            .when(item.audio_reactive, |fields| {
+                fields.child(detail_row("Audio reactive", "Declared in project".into()))
+            })
             .child(detail_row(
                 "Content rating",
                 item.meta.rating.label().to_owned(),
