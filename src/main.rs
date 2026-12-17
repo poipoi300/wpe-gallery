@@ -1309,8 +1309,9 @@ fn init_logging() {
     }
 }
 fn bind_gallery_keys(cx: &mut App) {
-    let gallery_keys =
-        Some("Gallery && !Input && !Dialog && !Popover && !PopupMenu && !WallpaperProperties");
+    let gallery_context =
+        "Gallery && !Input && !Dialog && !Popover && !PopupMenu && !WallpaperProperties";
+    let gallery_keys = Some(gallery_context);
     cx.bind_keys([
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new(
@@ -1340,7 +1341,11 @@ fn bind_gallery_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-j", OpenLocalProjects, gallery_keys),
         KeyBinding::new("ctrl-shift-n", NextPlaylistWallpaper, gallery_keys),
         KeyBinding::new("ctrl-shift-o", RestoreShortcutProfile, gallery_keys),
-        KeyBinding::new("enter", Apply, gallery_keys),
+        KeyBinding::new(
+            "enter",
+            Apply,
+            Some(&format!("{gallery_context} && !InspectorPlayback")),
+        ),
         KeyBinding::new("right", Next, gallery_keys),
         KeyBinding::new("left", Previous, gallery_keys),
         KeyBinding::new("up", Up, gallery_keys),
@@ -2287,6 +2292,98 @@ mod tests {
         gallery2.read_with(cx, |g, _| {
             assert!(g.collections.is_favourite("1001"));
             assert!(g.collections.in_collection("Calm", "1001"));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn audio_reactive_inspector_opens_playback_settings(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, px, size};
+        use gpui_component::WindowExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut plain = wallpaper("1001");
+        plain.audio_reactive = false;
+        let mut reactive = wallpaper("1002");
+        reactive.audio_reactive = true;
+        let mut env = test_env(tmp.path());
+        env.playback_probe = Arc::new(|| {
+            Ok(renderer::playback::Capabilities {
+                audio_processing: true,
+                ..Default::default()
+            })
+        });
+        let (window, gallery) = open_gallery(cx, vec![plain, reactive], Vec::new(), Some(0), env);
+        mark_all_safe(cx, window, &gallery, 2);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.simulate_resize(size(px(1080.), px(800.)));
+        cx.run_until_parked();
+        assert!(view.debug_bounds("audio-playback-link").is_none());
+
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| g.select(1, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(view.debug_bounds("audio-playback-link").is_some());
+        view.update(|window, _| {
+            for _ in 0..32 {
+                if window
+                    .context_stack()
+                    .iter()
+                    .any(|ctx| ctx.contains("InspectorPlayback"))
+                {
+                    return;
+                }
+                window.focus_next();
+            }
+            panic!("Wallpaper playback must be reachable through the focus order");
+        });
+        let previous_focus = view.update(|window, cx| window.focused(cx));
+        let previous_status = gallery.read_with(cx, |g, _| g.status.clone());
+        view.simulate_keystrokes("enter");
+        view.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        gallery.read_with(cx, |g, _| {
+            assert_eq!(g.status, previous_status, "Enter must not apply")
+        });
+        view.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        let initial_focus = view.update(|window, cx| window.focused(cx).unwrap());
+        view.simulate_keystrokes("tab");
+        view.update(|window, cx| {
+            assert!(!initial_focus.is_focused(window));
+            assert!(initial_focus.contains_focused(window, cx));
+            assert!(
+                window
+                    .context_stack()
+                    .iter()
+                    .any(|context| context.contains("PlaybackAudioProcessing"))
+            );
+        });
+        view.simulate_keystrokes("escape");
+        view.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(window.focused(cx), previous_focus);
+        });
+        let link = view.debug_bounds("audio-playback-link").unwrap();
+        view.simulate_click(link.center(), Modifiers::default());
+        view.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        view.simulate_keystrokes("escape");
+
+        std::fs::write(tmp.path().join("playback.json"), "{").unwrap();
+        view.simulate_click(link.center(), Modifiers::default());
+        view.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        let alert_focus = view.update(|window, cx| window.focused(cx).unwrap());
+        for _ in 0..3 {
+            view.simulate_keystrokes("tab");
+            view.update(|window, cx| assert!(alert_focus.contains_focused(window, cx)));
+        }
+        view.simulate_keystrokes("escape");
+        view.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(window.focused(cx), previous_focus);
         });
     }
 

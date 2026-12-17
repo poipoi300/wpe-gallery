@@ -1,11 +1,11 @@
 use super::dialogs::tab_within;
-use super::{WARN_FG, muted};
+use super::{PEARL, WARN_FG, muted};
 use crate::Gallery;
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
-    dialog::DialogButtonProps,
+    dialog::{Dialog, DialogButtonProps},
     divider::Divider,
     h_flex,
     input::{Input, InputState},
@@ -62,22 +62,63 @@ fn choice(
         }))
 }
 
+fn open_playback_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    build: impl Fn(Dialog, &mut Window, &mut App) -> Dialog + 'static,
+) {
+    let dialog_keys = Rc::new(RefCell::new(None));
+    let close_guard = dialog_keys.clone();
+    let dialog_focus = Rc::new(RefCell::new(None::<FocusHandle>));
+    let initial_focus = dialog_focus.clone();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let root_focused = initial_focus
+            .borrow()
+            .as_ref()
+            .is_some_and(|focus| focus.is_focused(window));
+        let dialog = dialog
+            .title("Wallpaper playback")
+            .when(root_focused, |dialog| dialog.border_color(rgb(PEARL)));
+        let close_guard = close_guard.clone();
+        build(dialog, window, cx).on_close(move |_, _, _| {
+            close_guard.borrow_mut().take();
+        })
+    });
+    if let Some(focus) = window.focused(cx) {
+        *dialog_focus.borrow_mut() = Some(focus.clone());
+        *dialog_keys.borrow_mut() = Some(cx.intercept_keystrokes(move |event, window, cx| {
+            if !focus.contains_focused(window, cx) {
+                return;
+            }
+            let stroke = &event.keystroke;
+            let tab_modifiers = Modifiers {
+                shift: stroke.modifiers.shift,
+                ..Default::default()
+            };
+            if stroke.key == "enter" {
+                // Focused buttons handle Enter on key up.
+                cx.stop_propagation();
+            } else if stroke.key == "tab" && stroke.modifiers == tab_modifiers {
+                // Keep Tab within the dialog instead of reaching the gallery.
+                tab_within(&focus, stroke.modifiers.shift, window, cx);
+                cx.stop_propagation();
+            }
+        }));
+    }
+}
+
 impl Gallery {
     pub(crate) fn open_playback_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !cfg!(target_os = "linux") {
             return;
         }
         let path = self.env.playback_path.clone();
-        self.focus.focus(window);
         let original = match Settings::read(&path) {
             Ok(settings) => settings,
             Err(error) => {
                 let message = format!("Cannot read {}: {error:#}", path.display());
-                window.open_dialog(cx, move |dialog, _, _| {
-                    dialog
-                        .title("Wallpaper playback")
-                        .alert()
-                        .child(muted(message.clone()))
+                open_playback_dialog(window, cx, move |dialog, _, _| {
+                    dialog.alert().child(muted(message.clone()))
                 });
                 return;
             }
@@ -107,48 +148,92 @@ impl Gallery {
                 .placeholder("0")
                 .default_value(original.volume.to_string())
         });
-        let dialog_keys = Rc::new(RefCell::new(None));
-        let close_guard = dialog_keys.clone();
-        window.open_dialog(cx, move |dialog, window, _| {
+        open_playback_dialog(window, cx, move |dialog, window, cx| {
             let probe = support.borrow();
             let ready = probe.is_some();
-            let capabilities = probe.as_ref()
+            let capabilities = probe
+                .as_ref()
                 .and_then(|result| result.as_ref().ok())
-                .copied().unwrap_or_default();
+                .copied()
+                .unwrap_or_default();
+            // Kit's disabled inputs retain their tab stops.
+            fps.read(cx).focus_handle(cx).tab_stop(capabilities.fps);
+            volume
+                .read(cx)
+                .focus_handle(cx)
+                .tab_stop(capabilities.volume);
             let probe_status = match probe.as_ref() {
                 None => Some("Checking renderer options…".into()),
                 Some(Err(message)) => Some(message.clone()),
                 Some(Ok(_)) => None,
             };
-            let hint = |supported, text| if supported { text } else { "Unavailable with this renderer." };
+            let hint = |supported, text| {
+                if supported {
+                    text
+                } else {
+                    "Unavailable with this renderer."
+                }
+            };
             let fps_field = row(
                 "Frame limit (FPS)",
                 hint(capabilities.fps, "Blank uses WPE_FPS, or 30 if unset."),
-                div().w(px(120.)).child(Input::new(&fps).small().disabled(!capabilities.fps)),
+                div()
+                    .w(px(120.))
+                    .child(Input::new(&fps).small().disabled(!capabilities.fps)),
             );
             let fullscreen_field = row(
                 "Fullscreen apps",
-                hint(capabilities.fullscreen, "Pause for active fullscreen apps on supported compositors."),
-                choice("fullscreen-pause", ["Pause", "Keep playing"],
-                    &draft, |s| &mut s.keep_playing_fullscreen, capabilities.fullscreen),
+                hint(
+                    capabilities.fullscreen,
+                    "Pause for active fullscreen apps on supported compositors.",
+                ),
+                choice(
+                    "fullscreen-pause",
+                    ["Pause", "Keep playing"],
+                    &draft,
+                    |s| &mut s.keep_playing_fullscreen,
+                    capabilities.fullscreen,
+                ),
             );
             let particles_field = row(
                 "Scene particles",
-                hint(capabilities.particles, "Hide particles to reduce scene work."),
-                choice("scene-particles", ["Show", "Hide"],
-                    &draft, |s| &mut s.disable_particles, capabilities.particles),
+                hint(
+                    capabilities.particles,
+                    "Hide particles to reduce scene work.",
+                ),
+                choice(
+                    "scene-particles",
+                    ["Show", "Hide"],
+                    &draft,
+                    |s| &mut s.disable_particles,
+                    capabilities.particles,
+                ),
             );
             let volume_field = row(
                 "Scene and video volume (%)",
-                hint(capabilities.volume, "0 requests mute. Older renderers can still play video sound."),
-                div().w(px(120.)).child(Input::new(&volume).small().disabled(!capabilities.volume)),
+                hint(
+                    capabilities.volume,
+                    "0 requests mute. Older renderers can still play video sound.",
+                ),
+                div()
+                    .w(px(120.))
+                    .child(Input::new(&volume).small().disabled(!capabilities.volume)),
             );
             let audio_field = row(
                 "Audio processing",
-                hint(capabilities.audio_processing, "Reacts to the renderer’s automatic audio source."),
-                choice("audio-processing", ["Default", "Off"],
-                    &draft, |s| &mut s.disable_audio_processing, capabilities.audio_processing),
-            );
+                hint(
+                    capabilities.audio_processing,
+                    "Reacts to the renderer’s automatic audio source.",
+                ),
+                choice(
+                    "audio-processing",
+                    ["Default", "Off"],
+                    &draft,
+                    |s| &mut s.disable_audio_processing,
+                    capabilities.audio_processing,
+                ),
+            )
+            .key_context("PlaybackAudioProcessing");
             let reset_draft = draft.clone();
             let reset_fps = fps.clone();
             let reset_volume = volume.clone();
@@ -158,13 +243,15 @@ impl Gallery {
             let save_fps = fps.clone();
             let save_volume = volume.clone();
             let path = path.clone();
-            let close_guard = close_guard.clone();
             let height = window.viewport_size().height;
             let compact = height < px(640.);
-            let status_space = if probe_status.is_some() || error.borrow().is_some() { px(32.) } else { px(0.) };
+            let status_space = if probe_status.is_some() || error.borrow().is_some() {
+                px(32.)
+            } else {
+                px(0.)
+            };
 
-            dialog.title("Wallpaper playback")
-                .width(px(488.))
+            dialog.width(px(488.))
                 .when(compact, |dialog| dialog.margin_top(px(12.)))
                 .confirm()
                 .button_props(DialogButtonProps::default().ok_text("Save settings").cancel_text("Cancel"))
@@ -204,7 +291,6 @@ impl Gallery {
                             body.child(Label::new(message).text_sm().text_color(rgb(WARN_FG)))
                         }),
                 )
-                .on_close(move |_, _, _| { close_guard.borrow_mut().take(); })
                 .on_ok(move |_, window, cx| {
                     let result = (|| -> anyhow::Result<()> {
                         anyhow::ensure!(ready, "Checking renderer options…");
@@ -227,26 +313,5 @@ impl Gallery {
                     }
                 })
         });
-        if let Some(focus) = window.focused(cx) {
-            *dialog_keys.borrow_mut() = Some(cx.intercept_keystrokes(move |event, window, cx| {
-                if !focus.contains_focused(window, cx) {
-                    return;
-                }
-                let stroke = &event.keystroke;
-                let tab_modifiers = Modifiers {
-                    shift: stroke.modifiers.shift,
-                    ..Default::default()
-                };
-                if stroke.key == "enter" {
-                    // A focused button handles Enter on key up. Skip Kit's
-                    // dialog-wide Confirm on key down, including on Cancel.
-                    cx.stop_propagation();
-                } else if stroke.key == "tab" && stroke.modifiers == tab_modifiers {
-                    // GPUI's tab order includes the gallery behind the dialog.
-                    tab_within(&focus, stroke.modifiers.shift, window, cx);
-                    cx.stop_propagation();
-                }
-            }));
-        }
     }
 }

@@ -573,7 +573,10 @@ impl Render for Gallery {
                 this.toggle_preview_motion(cx);
             }))
             .on_action(cx.listener(|this, _: &OpenPlaybackSettings, window, cx| {
-                this.open_playback_settings(window, cx);
+                if cfg!(target_os = "linux") {
+                    this.focus.focus(window);
+                    this.open_playback_settings(window, cx);
+                }
             }))
             .when(cfg!(target_os = "linux"), |root| {
                 #[cfg(target_os = "linux")]

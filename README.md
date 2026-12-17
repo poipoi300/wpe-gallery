@@ -269,6 +269,11 @@ verified launcher reads them on the next Apply or renderer start.
 | Scene and video volume | Zero uses `--silent`. A nonzero percent maps to the renderer's `--volume` scale. Renderer automute still applies, and audio from the old and new renderer can overlap during a swap. Web wallpaper volume is outside this control. Video mute needs a renderer with the [video mute fix](https://github.com/Almamu/linux-wallpaperengine/commit/ab76bc0264bbce961bc208d74b0921d319a80782). |
 | Audio processing | `--no-audio-processing` turns off reactions to system playback. When enabled, compatible wallpapers use the renderer's automatic audio source. The inspector shows when the wallpaper declares audio processing support. |
 
+For a wallpaper that declares audio processing, the inspector's **Wallpaper
+playback…** button opens the shared settings. Actual audio response depends on
+the renderer and the wallpaper. See the [renderer compatibility probes](VALIDATION.md#issue-8-renderer-compatibility)
+for version-specific scene, input, audio, and web results.
+
 The dialog checks options advertised by the installed renderer. The launcher
 checks again before starting a renderer with saved overrides and logs each
 unsupported override it falls back from. An unreadable or incompatible playback
@@ -371,6 +376,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 python3 tests/hash_compatibility.py
 python3 -I tests/test_cef_startup_repro.py
+python3 -I tests/test_renderer_compat_fixtures.py
 ```
 
 ### Vendored patches

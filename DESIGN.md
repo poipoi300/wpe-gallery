@@ -83,6 +83,10 @@ The editor uses a hex field with a swatch for colors, step buttons next to
 sliders and plain path inputs for local files. F6 enters the controls and
 Escape returns focus to the gallery.
 
+Projects that declare audio processing show that declaration with a renderer
+compatibility hint. On Linux, the same group opens the existing Wallpaper
+playback dialog to check Audio processing.
+
 ## Components and states
 
 Use GPUI Kit controls (`Input`, `Button`, `DropdownMenu`, `Popover`, `Dialog`, `Checkbox`, `Switch`, `Collapsible`, `Tag`), labels, icons and layout primitives throughout. The artwork and grain use GPUI image elements. Keep thumbnail frames static. Animate only the hovered overflowing title and the visible selected GIF in the active gallery. Offer a persistent setting for preview animation.

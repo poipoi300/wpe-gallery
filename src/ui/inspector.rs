@@ -337,6 +337,7 @@ impl Gallery {
                                         _ = popover
                                             .update(cx, |state, cx| state.dismiss(window, cx));
                                         _ = playback_view.update(cx, |this, cx| {
+                                            this.focus.focus(window);
                                             this.open_playback_settings(window, cx);
                                         });
                                     }),
@@ -622,7 +623,29 @@ impl Gallery {
             .gap_2()
             .child(detail_row("Type", friendly_kind(&item.kind)))
             .when(item.audio_reactive, |fields| {
-                fields.child(detail_row("Audio reactive", "Declared in project".into()))
+                fields.child(
+                    v_flex()
+                        .gap_1()
+                        .items_start()
+                        .child(detail_row("Audio reactive", "Declared in project".into()).w_full())
+                        .child(muted("Audio response depends on the installed renderer.").text_xs())
+                        .when(cfg!(target_os = "linux"), |row| {
+                            row.child(
+                                div()
+                                    .key_context("InspectorPlayback")
+                                    .debug_selector(|| "audio-playback-link".into())
+                                    .child(
+                                        Button::new("audio-playback-settings")
+                                            .small()
+                                            .outline()
+                                            .label("Wallpaper playback…")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_playback_settings(window, cx);
+                                            })),
+                                    ),
+                            )
+                        }),
+                )
             })
             .child(detail_row(
                 "Content rating",

@@ -250,3 +250,83 @@ settings.
   returned to the gallery, including after discarding a pointer edit, and the
   saved metadata appeared after restart. The whitelist and wallpaper assignments
   were untouched.
+
+## Issue #8 renderer compatibility
+
+These probes used stock Arch Linux `linux-wallpaperengine-git r643.a0ddce58-2`
+([upstream a0ddce58](https://github.com/Almamu/linux-wallpaperengine/commit/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe)),
+glibc 2.44, headless Sway on Wayland, and Mesa with the Radeon render node.
+All projects, textures, shaders, and sound inputs were generated locally.
+The documented Windows behavior comes from the Wallpaper Engine designer
+documentation. A Windows comparison run remains open.
+
+| Probe | Observed on this renderer build |
+| --- | --- |
+| Scene baseline and custom shader | **Pass.** The empty scene held RGB `(32, 48, 64)`. A one-pass shader drew a rectangle with center RGB `(230, 166, 51)` on the same background. |
+| Click and held drag on an image layer | **Unsupported for the tested SceneScript binding.** The log confirmed that its script module loaded. Wayland delivered a hover inside the image, an inside press/release, then a press inside, eight motion events reaching outside the image, and a final release. The image script logged no cursor callbacks and no `update` marker. In this build the [image script path](https://github.com/Almamu/linux-wallpaperengine/blob/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe/src/WallpaperEngine/Scripting/ScriptEngine.cpp#L568-L636) has no cursor event dispatch and [`cursorLeftDown`](https://github.com/Almamu/linux-wallpaperengine/blob/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe/src/WallpaperEngine/Scripting/InputObject.cpp#L30-L34) returns false. The separate text layer control did run its `update` callback and painted “SceneScript updates.” [Documented Windows cursor events](https://docs.wallpaperengine.io/en/scene/scenescript/reference/event/cursor.html). |
+| Effect pass | **Pass at startup.** The same material gave center RGB `(51, 166, 230)` with the channel-swap effect enabled and `(230, 166, 51)` with it disabled. **Unverified after startup.** The scripted toggle left the effect visible, and its bound script never emitted the update marker needed to prove the visibility changed. [Documented Windows effects](https://docs.wallpaperengine.io/en/scene/effects/introduction.html). |
+| SceneScript vectors | **Unsupported for the tested `Vec3.add` call.** The returned vector exposed its `x` component. Calling `add(1)` logged `[uninitialized]`. This matches the native vector method lookup and error reported in [upstream #732](https://github.com/Almamu/linux-wallpaperengine/issues/732). |
+| Audio spectrum shader | **Pass for audio response.** The recorder opened the private null sink's monitor. Silence and the same tone with `--no-audio-processing` produced RGB `(0, 0, 64)`. **Unsupported for stereo separation in this probe.** Separate left-only and right-only tones both produced `(255, 255, 64)`. The [recorder requests mono](https://github.com/Almamu/linux-wallpaperengine/blob/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe/src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp#L101-L111) and the [shader pass binds both channels to the same spectrum](https://github.com/Almamu/linux-wallpaperengine/blob/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe/src/WallpaperEngine/Render/Objects/Effects/CPass.cpp#L884-L890). [Documented Windows audio uniforms](https://docs.wallpaperengine.io/en/scene/shader/variables.html#audio). |
+| Particle sprites and vortex | **Pass for the ordinary vortex.** The dots moved between captures, and `--disable-particles` removed them. **Unsupported for the tested audio-driven vortex.** With audio mode enabled, the dots stayed at the same location under the tone that activated the spectrum shader. In this build the [audio-mode vortex uses zero audio amplitude](https://github.com/Almamu/linux-wallpaperengine/blob/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe/src/WallpaperEngine/Render/Objects/CParticle.cpp#L1310-L1340). [Documented Windows vortex operator](https://docs.wallpaperengine.io/en/scene/particles/component/operator.html#vortex). |
+| Web | **Startup failed on this package** with bundled CEF 135.0.17 and `close symbol missing` / `SIGTRAP`. The existing [issue #9 synthetic check](#issue-9-cef-web-startup-diagnostic-and-reproducer) establishes the startup result and its scene control. Web interaction and audio remain unverified on this build. [Upstream #628](https://github.com/Almamu/linux-wallpaperengine/issues/628). |
+
+### Reproduce the scene probes
+
+Generate the fixtures offline with Python 3. The generator takes a new
+directory and writes only synthetic local assets.
+
+```sh
+python3 -I -B tests/test_renderer_compat_fixtures.py
+python3 -I -B tests/renderer_compat_fixtures.py /private/test/fixtures
+```
+
+Run the stock renderer from a dedicated headless Sway compositor with a single
+`640×480` output at scale 1, a private runtime, home and configuration, and
+no access to the live session, Steam folders, audio devices or network.
+Start a separate D-Bus session bus inside the test runtime and point
+`DBUS_SESSION_BUS_ADDRESS` at its socket. Use `XDG_SESSION_TYPE=wayland`.
+Wayland input needs Sway's virtual pointer support and a pointer client.
+Use `grim` to capture frames after checking the renderer's environment in
+`/proc/<pid>/environ`. The text control also needs an installed fallback
+font at a path the renderer recognizes, such as
+`/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf` in the test
+namespace.
+
+```sh
+WAYLAND_DEBUG=client linux-wallpaperengine \
+  --assets-dir /private/test/fixtures/assets \
+  --screen-root HEADLESS-1 --bg /private/test/fixtures/pointer \
+  --fps 30 --silent --noautomute --no-audio-processing
+```
+
+- Start a fresh renderer for each project directory named in the table. For
+  `pointer`, watch for `PROBE` markers and `wl_pointer` events in the log.
+  The tile spans about `x=200…440, y=160…320`. Move inside it, click at
+  `(330,230)`, then drag from there to `(540,230)` and release. The
+  repository's `tests/wayland/pointer-device.c` includes a drag command.
+- For `effect-on`, `effect-off` and `effect-toggle`, compare the center
+  pixels. Wait at least 60 frames before checking the toggle and require the
+  bound script's log marker before interpreting it. Look for the standalone
+  text update and vector method markers in the `text` and `vector` logs.
+  For an eventual Windows vector control, move the input lookup into
+  `init` or `update` because the Windows API exposes it in callbacks.
+  [Documented Windows input properties](https://docs.wallpaperengine.io/en/scene/scenescript/reference/class/IInput.html).
+- For `spectrum` and `audio-vortex`, use a private PipeWire PulseAudio
+  server whose only and default sink is a null sink. Start with silence,
+  then play an isolated 1 kHz tone on its left channel and separately on
+  its right channel. Confirm the renderer records the sink's monitor and
+  run both `spectrum` and `audio-vortex` without `--no-audio-processing`.
+  Add `--no-audio-processing` to the disabled `spectrum` control.
+  Capture several frames of `vortex` and `audio-vortex` and compare dot
+  positions. Repeat the ordinary vortex with `--disable-particles` as the
+  clear-background control.
+
+### Gallery verification
+
+The inspector uses the project's existing audio declaration and opens Wallpaper
+playback. The dialog continues to probe the installed renderer's advertised
+options. The GPUI regression checks that the shortcut appears only for
+declared audio processing, opens the dialog on click or Enter without running
+Apply, and restores focus after Escape. An isolated
+headless Wayland run checked both 344 and 268 pixel inspector widths and the
+dialog's available, unavailable, and failed-probe states with a stub renderer.
