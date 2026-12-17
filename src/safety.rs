@@ -215,7 +215,7 @@ pub(crate) struct Fingerprint {
     #[cfg(unix)]
     pub(crate) identity: (u64, u64, i64, i64),
 }
-fn fingerprint(metadata: &fs::Metadata) -> Result<Fingerprint> {
+pub(crate) fn fingerprint(metadata: &fs::Metadata) -> Result<Fingerprint> {
     ensure!(
         !metadata.file_type().is_symlink() && (metadata.is_file() || metadata.is_dir()),
         "links and special files are not accepted"

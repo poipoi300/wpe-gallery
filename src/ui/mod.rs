@@ -3,6 +3,8 @@ mod dialogs;
 mod header;
 mod inspector;
 mod playback;
+#[cfg(target_os = "linux")]
+mod projects;
 mod property_editor;
 pub(crate) use property_editor::PropertyEditor;
 
@@ -573,6 +575,15 @@ impl Render for Gallery {
             .on_action(cx.listener(|this, _: &OpenPlaybackSettings, window, cx| {
                 this.open_playback_settings(window, cx);
             }))
+            .when(cfg!(target_os = "linux"), |root| {
+                #[cfg(target_os = "linux")]
+                let root = root.on_action(cx.listener(
+                    |this, _: &crate::OpenLocalProjects, window, cx| {
+                        this.open_local_projects(window, cx);
+                    },
+                ));
+                root
+            })
             .on_action(cx.listener(|this, _: &OpenAutomation, window, cx| {
                 this.open_automation(window, cx);
             }))

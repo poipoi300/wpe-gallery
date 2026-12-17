@@ -32,6 +32,37 @@ reloads. Gallery appearance, sidebar width and sort order are saved in
 The gallery is local-only. Workshop subscriptions are managed in Steam.
 See the [issue tracker](https://github.com/poipoi300/wpe-gallery/issues).
 
+## Local projects
+
+On Linux, open **Local projects…** from the gear or press **Ctrl+Shift+J**.
+Enter the full path to a PNG, JPEG, WebP, GIF, MP4 or WebM file and choose
+**Create from image or video**, or enter an image, scene, video or web project
+folder containing `project.json` and choose **Import project folder**. Select a
+folder containing the files you want to copy. Imports keep the folder layout,
+leave the source intact, and detach its Workshop ID and URL. Drafts live in
+`$XDG_DATA_HOME/wpe-gallery/projects` (normally
+`~/.local/share/wpe-gallery/projects`).
+
+Use **Save metadata** to keep title and description changes. **Copy folder
+path** gives you the managed copy to open in your own tools. After editing the
+files there, choose **Refresh from disk**. **Validate files** checks the
+manifest, the main file and optional preview it names, and the folder
+structure. **Export copy** repeats those checks and creates a separate folder in
+`$XDG_DATA_HOME/wpe-gallery/exports`. Links and special files are rejected.
+Folders can contain up to 20,000 entries and 8 GiB of assets. The separate
+manifest limit is 4 MiB. Keeping the folder operations anchored and committing
+copies without overwriting existing folders uses Linux directory descriptors
+and `renameat2`.
+
+Validation is structural. Draft assets are copied as files and never previewed
+or run by the gallery. Image drafts contain a local manifest and the source
+image. Wallpaper Engine's image authoring uses scene projects. Packed scenes
+can be copied, but editable scene source depends on the original project.
+Scene and web authoring, editor launch and compatibility, and Workshop publishing remain
+tracked in [issue #7](https://github.com/poipoi300/wpe-gallery/issues/7).
+See [Wallpaper Engine's scene editor](https://docs.wallpaperengine.io/en/scene/overview.html)
+and its [guide to editing packed scenes](https://help.wallpaperengine.io/en/functionality/editingwallpapers.html).
+
 ## Wallpaper properties
 
 Open a scene wallpaper to edit its supported controls in the inspector.
