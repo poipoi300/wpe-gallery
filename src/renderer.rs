@@ -15,6 +15,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 pub mod compat;
+pub mod playback;
 #[cfg(target_os = "linux")]
 mod supervisor;
 
@@ -814,42 +815,14 @@ pub(crate) fn plan(expected: Option<&Config>, launching: bool) -> Result<LaunchP
         fallbacks,
         ..
     } = selection;
-    let fps = std::env::var("WPE_FPS").unwrap_or("30".into());
-    ensure!(
-        fps.parse::<u32>().is_ok_and(|n| (1..=1000).contains(&n)),
-        "WPE_FPS must be 1..1000"
-    );
-    let mut args = vec![
-        compat::DEFAULT_RENDERER_PATH.into(),
-        "--silent".into(),
-        "--fps".into(),
-        fps,
-        "--fullscreen-pause-only-active".into(),
-        "--fullscreen-pause-ignore-appid".into(),
-        crate::APP_ID.into(),
-        "--scaling".into(),
-        "fill".into(),
-    ];
-
-    for (output, path) in paths {
-        args.extend([
-            "--screen-root".into(),
-            output,
-            "--bg".into(),
-            path.to_string_lossy().into_owned(),
-            "--scaling".into(),
-            "fill".into(),
-        ]);
-    }
-    args.extend(property_args);
     if launching && display_discovery_failed && (expected.is_some() || selected.has_properties()) {
         return Err(PropertyPlanError(
             "Cannot confirm connected displays for wallpaper properties.".into(),
         )
         .into());
     }
-    let plan = LaunchPlan {
-        args,
+    let mut plan = LaunchPlan {
+        args: Vec::new(),
         selected,
         fallbacks,
         #[cfg(target_os = "linux")]
@@ -864,6 +837,20 @@ pub(crate) fn plan(expected: Option<&Config>, launching: bool) -> Result<LaunchP
         !plan.selected.is_empty(),
         "no reviewed-safe, hash-matching assignment; renderer not started"
     );
+    plan.args.push(compat::DEFAULT_RENDERER_PATH.into());
+    plan.args.extend(playback::launch_arguments(launching)?);
+    plan.args.extend(["--scaling".into(), "fill".into()]);
+    for (output, path) in paths {
+        plan.args.extend([
+            "--screen-root".into(),
+            output,
+            "--bg".into(),
+            path.to_string_lossy().into_owned(),
+            "--scaling".into(),
+            "fill".into(),
+        ]);
+    }
+    plan.args.extend(property_args);
     Ok(plan)
 }
 pub fn arguments() -> Result<Vec<String>> {

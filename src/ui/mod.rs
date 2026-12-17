@@ -1,6 +1,7 @@
 mod dialogs;
 mod header;
 mod inspector;
+mod playback;
 mod property_editor;
 pub(crate) use property_editor::PropertyEditor;
 
@@ -567,6 +568,12 @@ impl Render for Gallery {
             }))
             .on_action(cx.listener(|this, _: &RefreshLibrary, _, cx| {
                 this.refresh_library(cx);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePreviewMotion, _, cx| {
+                this.toggle_preview_motion(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenPlaybackSettings, window, cx| {
+                this.open_playback_settings(window, cx);
             }))
             .child(
                 img(surface::grain())

@@ -147,7 +147,11 @@ The launcher finds each enabled output's entry and its current connector, skips 
 linux-wallpaperengine --silent --fps WPE_FPS --fullscreen-pause-only-active --fullscreen-pause-ignore-appid io.github.poipoi300.wpe-gallery --scaling fill --screen-root DP-1 --bg /verified/SteamLibrary/steamapps/workshop/content/431960/1234567890 --scaling fill --screen-root HDMI-A-1 --bg /verified/SteamLibrary/steamapps/workshop/content/431960/2345678901 --scaling fill
 ```
 
-It preserves WPE_FPS (30 by default) and the existing fullscreen pause rule, while ignoring a fullscreen gallery window so applying wallpapers from fullscreen does not stall swaps.
+This is the default playback configuration. It preserves `WPE_FPS` (30 when
+unset), requests mute with `--silent` and pauses when an active app is fullscreen
+on supported Wayland compositors. Older renderers can still play video sound with
+`--silent`. The renderer ignores a fullscreen gallery window so applying
+wallpapers from it does not stall swaps.
 Non-runnable Workshop items (such as Wallpaper Engine presets without a `type` or `file` in `project.json`) are hidden from the default `Safe only` grid and refused by both Apply and the launcher.
 Before assignments.json exists, WPE_BG and WPE_OUTPUT (a display identity or connector name) from wallpaper.env retain
 their single-display behavior, subject to the same whitelist checks; unset WPE_OUTPUT uses the first active Wayland output (niri fallback). Remove assignments.json to return to that mode.
@@ -157,6 +161,29 @@ and reopen the app after display changes. Hotplug handling is future work.
 The launcher checks assignment overrides against each project's declarations
 before starting the shared renderer. See [Wallpaper properties](#wallpaper-properties).
 Inspect `journalctl --user -u linux-wallpaperengine.service` for renderer failures.
+
+### Wallpaper playback
+
+Open **Wallpaper playback…** from the gallery settings gear, or press
+<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>. Settings are saved to
+`$XDG_CONFIG_HOME/linux-wallpaperengine/playback.json` for all outputs. The
+verified launcher reads them on the next Apply or renderer start.
+
+| Setting | Renderer behavior |
+| --- | --- |
+| Frame limit | `--fps`. A saved limit of 1–1000 overrides `WPE_FPS`. Leave it blank to inherit `WPE_FPS`, or 30 when unset. |
+| Fullscreen apps | `--no-fullscreen-pause` keeps playback running. The default pauses for active fullscreen apps when the compositor supports fullscreen detection and excludes the gallery. |
+| Scene particles | `--disable-particles` skips particles in scene wallpapers. |
+| Scene and video volume | Zero uses `--silent`. A nonzero percent maps to the renderer's `--volume` scale. Renderer automute still applies, and audio from the old and new renderer can overlap during a swap. Web wallpaper volume is outside this control. Video mute needs a renderer with the [video mute fix](https://github.com/Almamu/linux-wallpaperengine/commit/ab76bc0264bbce961bc208d74b0921d319a80782). |
+| Audio processing | `--no-audio-processing` turns off reactions to system playback. When enabled, compatible wallpapers use the renderer's automatic audio source. The inspector shows when the wallpaper declares audio processing support. |
+
+The dialog checks options advertised by the installed renderer. The launcher
+checks again before starting a renderer with saved overrides and logs each
+unsupported override it falls back from. An unreadable or incompatible playback
+file also uses the defaults and is preserved for repair. The argument preview
+prints proposed flags without invoking the renderer. Live pause, resume and stop,
+focus and battery rules, general application rules, audio source selection, and
+live audio diagnostics remain unavailable.
 
 ### Web wallpaper CEF startup note
 
@@ -223,7 +250,11 @@ is on top.
 Only virtualized visible rows request thumbnails. One thumbnail worker and one
 selected-preview worker cap concurrent decodes at two. Changing selection cancels
 the previous request; cancelled GIF work stops between frames. Static grid tiles
-do not animate. Only the selected details image uses GPUI's animation scheduling.
+do not animate. The selected GIF advances only while the gallery window is
+active and the preview is at least partly visible in the inspector. It holds
+its current frame when paused and resumes with that frame's full delay. The
+**Preview motion** preference in Gallery settings can keep previews still.
+<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd> toggles it from the gallery.
 
 Grid thumbnails use the tile width in display pixels, rounded up in 128-pixel steps
 to a maximum of 1024×576. The grid center-crops before downsampling and preserves

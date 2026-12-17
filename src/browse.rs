@@ -444,6 +444,7 @@ mod tests {
             tags,
             description: desc.into(),
             properties: serde_json::Value::Null,
+            audio_reactive: false,
             preview: None,
             content_rating: rating.map(String::from),
             resolution,
