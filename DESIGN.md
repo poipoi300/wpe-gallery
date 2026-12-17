@@ -67,6 +67,8 @@ Workshop ID in the inspector. Both use secondary buttons with an external-link
 icon and open the browser on activation. Enter activates a focused Workshop
 button, and Escape returns focus to the gallery.
 
+In a dialog with a scrolling area (Wallpaper playback, Playlists and schedules, Local projects and its project and file lists), moving keyboard focus to a control scrolls the area by the least amount that shows the control's whole row or field, label included. Mouse scrolling never moves focus, and the area doesn't jump back until focus moves again.
+
 Wallpaper playback uses a dialog with labeled fields, plain-language control states and a separate Save action. Its text states when settings take effect and identifies options unavailable with the installed renderer. A control that another setting makes irrelevant stays in place, disabled, with a hint naming that setting. The playable-content gate remains at Apply.
 
 A Live audio row stays in view below the scrolling playback options. Its button opens a second dialog over the first that reports the running wallpaper's sound in plain sentences, with a Check again action. Escape closes only that dialog and returns focus to its button. When there is no report, for example because nothing is running, a warning-coloured message says why.

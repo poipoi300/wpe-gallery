@@ -425,6 +425,27 @@ settings.
   All three tabs were visually checked. No live audio, library, account or
   wallpaper service was used.
 
+## Issue #23 focused controls in scrolling dialogs
+
+- GPUI tests Tab and Shift+Tab through every control of the scrolling areas
+  and assert each focused row or field lies whole inside its viewport. They
+  cover Local projects at 1280×600, with 9 drafts and 14 files so both nested
+  lists scroll; Wallpaper playback at 820×560; and Playlists and schedules at
+  700×480, where a wrapping row is taller than the area. They also check that
+  the Editor command field, focused by its toggle before it is first drawn,
+  scrolls into view. Disabling the follow step, the top alignment, the nested
+  list follow, the retry for newly drawn controls, or any of the added focus
+  targets makes at least one test fail.
+- On private headless Sway at 1280×600 with Mesa Radeon, the keyboard plan in
+  tests/gui_local_projects.json passed. The captures show the file path field
+  and the Editor command field fully in view at the bottom of the scroll area
+  when they take focus. At 820×560, tabbing through Wallpaper playback scrolled
+  each option into view down to Audio processing.
+- Kit's scroll wrapper had dropped the playback options' row gap. The new area
+  keeps it, so the options are spaced as designed and scroll sooner. At
+  1280×800 the list now scrolls after Fullscreen apps, and at 820×560
+  Pointer interaction sits at the fold, unlike the Issue #6 captures.
+
 ## Issue #7 local projects
 
 - Offline Rust tests cover image and video drafts, all four folder import
