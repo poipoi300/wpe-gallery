@@ -156,6 +156,8 @@ actions!(
         ClearOrBlurSearch,
         ToggleFavourite,
         RefreshLibrary,
+        BrowseWorkshop,
+        OpenWorkshopItem,
         TogglePreviewMotion,
         OpenPlaybackSettings,
         OpenAutomation,
@@ -1327,13 +1329,15 @@ fn bind_gallery_keys(cx: &mut App) {
         KeyBinding::new(
             "escape",
             FocusGrid,
-            Some("WallpaperProperties && !PopupMenu"),
+            Some("(WallpaperProperties || WorkshopLink) && !PopupMenu"),
         ),
         KeyBinding::new("enter", FocusGrid, Some("WallpaperProperties && Input")),
         KeyBinding::new("enter", FocusGrid, Some("SearchInput && !Dialog")),
         KeyBinding::new("escape", ClearOrBlurSearch, Some("SearchInput && !Dialog")),
         KeyBinding::new("ctrl-d", ToggleFavourite, gallery_keys),
         KeyBinding::new("ctrl-r", RefreshLibrary, gallery_keys),
+        KeyBinding::new("alt-w", BrowseWorkshop, gallery_keys),
+        KeyBinding::new("alt-shift-w", OpenWorkshopItem, gallery_keys),
         KeyBinding::new("ctrl-shift-m", TogglePreviewMotion, gallery_keys),
         KeyBinding::new("ctrl-shift-p", OpenPlaybackSettings, gallery_keys),
         KeyBinding::new("ctrl-shift-l", OpenAutomation, gallery_keys),
@@ -1344,7 +1348,9 @@ fn bind_gallery_keys(cx: &mut App) {
         KeyBinding::new(
             "enter",
             Apply,
-            Some(&format!("{gallery_context} && !InspectorPlayback")),
+            Some(&format!(
+                "{gallery_context} && !InspectorPlayback && !WorkshopLink"
+            )),
         ),
         KeyBinding::new("right", Next, gallery_keys),
         KeyBinding::new("left", Previous, gallery_keys),
@@ -2293,6 +2299,78 @@ mod tests {
             assert!(g.collections.is_favourite("1001"));
             assert!(g.collections.in_collection("Calm", "1001"));
         });
+    }
+
+    #[gpui::test]
+    fn workshop_links_follow_the_visible_selection(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (window, gallery) = open_gallery(
+            cx,
+            vec![wallpaper("1001"), wallpaper("0")],
+            Vec::new(),
+            Some(0),
+            test_env(tmp.path()),
+        );
+        mark_all_safe(cx, window, &gallery, 2);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        assert!(view.debug_bounds("browse-workshop").is_some());
+        assert!(view.debug_bounds("open-workshop-item").is_some());
+        assert_eq!(view.opened_url(), None);
+
+        let browse_url = "https://steamcommunity.com/app/431960/workshop/";
+        let item_url = "https://steamcommunity.com/sharedfiles/filedetails/?id=1001";
+        let previous_status = gallery.read_with(&view, |gallery, _| gallery.status.clone());
+        for url in [item_url, browse_url] {
+            let previous_url = view.opened_url();
+            let reachable = (0..32).any(|_| {
+                view.simulate_keystrokes("shift-tab");
+                view.update(|window, _| {
+                    window
+                        .context_stack()
+                        .iter()
+                        .any(|context| context.contains("WorkshopLink"))
+                })
+            });
+            assert!(
+                reachable,
+                "Workshop button must be keyboard reachable: {url}"
+            );
+            assert_eq!(view.opened_url(), previous_url, "focus alone opened a URL");
+            view.simulate_keystrokes("enter");
+            view.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            });
+            assert_eq!(view.opened_url().as_deref(), Some(url));
+            gallery.read_with(&view, |gallery, _| {
+                assert_eq!(gallery.status, previous_status)
+            });
+        }
+        view.simulate_keystrokes("escape");
+        view.update(|window, cx| assert!(gallery.read(cx).focus.is_focused(window)));
+        view.simulate_keystrokes("alt-shift-w");
+        assert_eq!(view.opened_url().as_deref(), Some(item_url));
+        view.simulate_keystrokes("alt-w");
+        assert_eq!(view.opened_url().as_deref(), Some(browse_url));
+
+        // The test platform records only the last URL. Seed an unrelated URL
+        // so an accidental handoff to either Workshop page changes that value.
+        let sentinel = "about:blank";
+        view.update(|_, cx| cx.open_url(sentinel));
+        view.update(|_, cx| gallery.update(cx, |gallery, cx| gallery.select(1, cx)));
+        gallery.read_with(&view, |gallery, _| {
+            assert_eq!(gallery.selected_visible(), Some(1))
+        });
+        view.simulate_keystrokes("alt-shift-w");
+        assert_eq!(view.opened_url().as_deref(), Some(sentinel));
+
+        view.update(|_, cx| gallery.update(cx, |gallery, cx| gallery.select(0, cx)));
+        view.simulate_keystrokes("ctrl-f z z z enter");
+        view.update(|window, cx| assert!(gallery.read(cx).focus.is_focused(window)));
+        gallery.read_with(&view, |gallery, _| {
+            assert_eq!(gallery.selected_visible(), None)
+        });
+        view.simulate_keystrokes("alt-shift-w");
+        assert_eq!(view.opened_url().as_deref(), Some(sentinel));
     }
 
     #[cfg(target_os = "linux")]

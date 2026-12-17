@@ -1,4 +1,6 @@
-use super::{EDGE, INK, MUTED, WARN_BG, WARN_EDGE, WARN_FG, friendly_kind, muted, section};
+use super::{
+    EDGE, INK, MUTED, WARN_BG, WARN_EDGE, WARN_FG, friendly_kind, muted, section, workshop,
+};
 use crate::{Gallery, browse};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -54,6 +56,12 @@ impl Gallery {
             .when(self.has_diagnostics(), |row| {
                 row.child(self.diagnostics_popover(cx))
             })
+            .child(workshop::link(
+                "browse-workshop",
+                "Browse Steam Workshop",
+                "Open Wallpaper Engine’s Workshop in your browser (Alt+W)",
+                workshop::BROWSE_URL,
+            ))
             .child(
                 div()
                     .ml_auto()
@@ -457,7 +465,7 @@ impl Gallery {
             .tooltip(if self.refreshing {
                 "Refreshing installed wallpapers…"
             } else {
-                "Refresh library (Ctrl+R)"
+                "Refresh installed wallpapers (Ctrl+R)"
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.refresh_library(cx);

@@ -6,6 +6,7 @@ mod playback;
 #[cfg(target_os = "linux")]
 mod projects;
 mod property_editor;
+mod workshop;
 pub(crate) use property_editor::PropertyEditor;
 
 use super::*;
@@ -568,6 +569,15 @@ impl Render for Gallery {
             }))
             .on_action(cx.listener(|this, _: &RefreshLibrary, _, cx| {
                 this.refresh_library(cx);
+            }))
+            .on_action(|_: &BrowseWorkshop, _, cx| cx.open_url(workshop::BROWSE_URL))
+            .on_action(cx.listener(|this, _: &OpenWorkshopItem, _, cx| {
+                if let Some(url) = this
+                    .selected_visible()
+                    .and_then(|index| workshop::item_url(&this.items[index].id))
+                {
+                    cx.open_url(&url);
+                }
             }))
             .on_action(cx.listener(|this, _: &TogglePreviewMotion, _, cx| {
                 this.toggle_preview_motion(cx);

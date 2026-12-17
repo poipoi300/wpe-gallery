@@ -61,6 +61,12 @@ The library opens directly on the grid beneath a compact wrapping browsing heade
 
 The right-hand inspector contains the display menu and settings gear. Drag its divider to resize it from the default width of 344 logical pixels. The gear holds thumbnail size, artwork edge lighting, the Safe only filter, Reload reviews, preview animation and Wallpaper playback. Thumbnail size, lighting, preview animation, preferred sidebar width and sort order persist between launches. Favourites and named collections persist separately in `collections.json`.
 
+**Browse Steam Workshop** (Alt+W) stays available in the wrapping header with
+an empty library. **Open Workshop page** (Alt+Shift+W) appears under a valid
+Workshop ID in the inspector. Both use secondary buttons with an external-link
+icon and open the browser on activation. Enter activates a focused Workshop
+button, and Escape returns focus to the gallery.
+
 Wallpaper playback uses a dialog with labeled fields, plain-language control states and a separate Save action. Its text states when settings take effect and identifies options unavailable with the installed renderer. The playable-content gate remains at Apply.
 
 Playlists and schedules opens from the gear. Its dialog has Playlists, Schedules

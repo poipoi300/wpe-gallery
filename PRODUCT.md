@@ -19,5 +19,7 @@ settings apply to the shared renderer at startup. Playlists, daily schedules
 and application rules are opt-in and run while the gallery is open. Local
 project drafts have a separate offline workflow for folder import, image and
 video creation, metadata edits and export. Asset authoring uses external tools.
-Workshop publishing, subscriptions and additional playback policies are tracked
-as future issues. No Steam account integration.
+The gallery can open Wallpaper Engine’s Workshop or an installed item’s page
+in the browser on request. Workshop publishing, in-app subscription management
+and additional playback policies are tracked as future issues. No Steam account
+integration.
