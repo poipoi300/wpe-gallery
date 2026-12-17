@@ -193,6 +193,19 @@ fn normalize_pkg_path(path: &str) -> String {
 
 /// Streams a PKGV table in O(1) memory, returning the bytes of `target_entry` if found.
 pub fn read_pkgv_entry<R: Read + Seek>(reader: &mut R, target_entry: &str) -> Result<Vec<u8>> {
+    let entry = pkgv_entry_range(reader, target_entry)?;
+    let length = entry.end - entry.start;
+    ensure!(length <= MAX_SCENE_JSON_BYTES, "PKGV entry too large");
+    reader.seek(SeekFrom::Start(entry.start))?;
+    let mut data = vec![0u8; length as usize];
+    reader.read_exact(&mut data)?;
+    Ok(data)
+}
+
+pub(crate) fn pkgv_entry_range<R: Read + Seek>(
+    reader: &mut R,
+    target_entry: &str,
+) -> Result<std::ops::Range<u64>> {
     let file_len = reader.seek(SeekFrom::End(0))?;
     reader.seek(SeekFrom::Start(0))?;
 
@@ -245,15 +258,11 @@ pub fn read_pkgv_entry<R: Read + Seek>(reader: &mut R, target_entry: &str) -> Re
 
     let base = reader.stream_position()?;
     let (offset, length) = matched.context("entry not found in PKGV")?;
-    ensure!(length <= MAX_SCENE_JSON_BYTES, "PKGV entry too large");
     let start = base.checked_add(offset).context("PKGV offset overflow")?;
     let end = start.checked_add(length).context("PKGV end overflow")?;
     ensure!(end <= file_len, "PKGV entry extends past EOF");
 
-    reader.seek(SeekFrom::Start(start))?;
-    let mut data = vec![0u8; length as usize];
-    reader.read_exact(&mut data)?;
-    Ok(data)
+    Ok(start..end)
 }
 
 #[derive(Deserialize)]
