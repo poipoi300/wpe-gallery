@@ -4,6 +4,8 @@ pub mod automation;
 pub mod backend;
 pub mod browse;
 pub mod collections;
+#[cfg(target_os = "linux")]
+pub mod editor;
 pub mod hash_cache;
 pub mod library;
 pub mod media;
