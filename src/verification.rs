@@ -18,7 +18,7 @@ impl Verification {
         match self {
             Self::Checking { .. } => self.progress().unwrap(),
             Self::Failed(error) => error.clone(),
-            Self::Ready if !has_items => "No wallpapers found. Download Workshop items through Steam, then reopen.".into(),
+            Self::Ready if !has_items => "No wallpapers found. Download Workshop items through Steam, then refresh the library (Ctrl+R).".into(),
             Self::Ready => "No verified safe wallpapers. Add reviewed entries to whitelist.json and reload reviews, or turn off Safe only in Gallery settings to inspect unreviewed items.".into(),
         }
     }
@@ -42,6 +42,11 @@ mod tests {
                 .contains("/fixture/whitelist.json")
         );
         assert!(!error.empty_message(true).contains("No verified safe"));
+        assert!(
+            Verification::Ready
+                .empty_message(false)
+                .contains("refresh the library (Ctrl+R)")
+        );
         assert!(
             Verification::Ready
                 .empty_message(true)

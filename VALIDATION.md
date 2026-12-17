@@ -330,3 +330,17 @@ declared audio processing, opens the dialog on click or Enter without running
 Apply, and restores focus after Escape. An isolated
 headless Wayland run checked both 344 and 268 pixel inspector widths and the
 dialog's available, unavailable, and failed-probe states with a stub renderer.
+
+## Steam Workshop browser handoff (#2)
+
+The GPUI tests use synthetic installed items to check the browser destinations,
+keyboard focus and activation, and the local selection gate. Enter on a focused
+Workshop button leaves Apply untouched. Escape returns focus to the gallery.
+
+A private headless Sway run at 1280 × 920 and 900 × 770 used synthetic
+wallpapers, a stub browser opener and the Mesa Radeon render device. Pointer
+activation and both keyboard shortcuts sent the expected HTTPS URLs. Startup,
+selection, an out-of-range ID and an item hidden by search produced no browser
+requests. The empty library kept its browse action, and Ctrl+R discovered
+synthetic files added after startup. The run used fixtures throughout, with
+isolated display, network and audio state.

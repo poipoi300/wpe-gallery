@@ -29,7 +29,24 @@ reloads. Gallery appearance, sidebar width and sort order are saved in
 `~/.config/wpe-gallery/preferences.json` on Linux). Favourites and named collections are saved in
 `$XDG_CONFIG_HOME/wpe-gallery/collections.json` (retaining IDs of temporarily uninstalled items and never overwriting an unreadable file).
 
-The gallery is local-only. Workshop subscriptions are managed in Steam.
+The gallery browses installed files offline. **Browse Steam Workshop** (Alt+W)
+opens Wallpaper Engine’s Workshop in your browser for search, pages, and
+previews. **Open Workshop page** (Alt+Shift+W) opens the selected installed
+item’s page. Use Steam for subscriptions, downloads, updates and voting where
+available. After Steam finishes downloading, use **Refresh** (Ctrl+R) to
+rescan installed files. Inspector dates come from local files or metadata.
+
+In-app discovery, Workshop ratings, authors, published update dates, download
+status and account actions remain tracked in
+[#2](https://github.com/poipoi300/wpe-gallery/issues/2).
+[Workshop search](https://partner.steamgames.com/doc/webapi/IPublishedFileService#QueryFiles)
+requires a user Web API key. The
+[keyless item lookup](https://partner.steamgames.com/doc/webapi/ISteamRemoteStorage#GetPublishedFileDetails)
+accepts known IDs. Its public reference covers request parameters, so the
+response fields for author and update metadata still need verification. The
+[Steamworks SDK](https://partner.steamgames.com/doc/sdk/api)
+requires an initialized Steam application context for
+[subscription, download state and voting](https://partner.steamgames.com/doc/api/ISteamUGC).
 See the [issue tracker](https://github.com/poipoi300/wpe-gallery/issues).
 
 ## Local projects

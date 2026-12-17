@@ -1,4 +1,4 @@
-use super::{EDGE, MUTED, WARN_BG, WARN_EDGE, WARN_FG, friendly_kind, muted, section};
+use super::{EDGE, MUTED, WARN_BG, WARN_EDGE, WARN_FG, friendly_kind, muted, section, workshop};
 use crate::{Gallery, media, preferences::ThumbnailSize, surface};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -669,6 +669,14 @@ impl Gallery {
                     .unwrap_or_else(|| "Unknown".into()),
             ))
             .child(detail_row("Workshop ID", item.id.clone()))
+            .when_some(workshop::item_url(&item.id), |fields, url| {
+                fields.child(h_flex().child(workshop::link(
+                    "open-workshop-item",
+                    "Open Workshop page",
+                    "Open this wallpaper’s Steam page in your browser (Alt+Shift+W)",
+                    url,
+                )))
+            })
             .child(detail_row(
                 "Properties",
                 item.properties
