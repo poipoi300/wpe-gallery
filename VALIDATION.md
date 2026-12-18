@@ -504,6 +504,51 @@ settings.
   Space toggled it back. With the fix, Enter only toggled Morning. Tab moved
   to New collection…, and Space opened its dialog with Morning still checked.
 
+### Keyboard focus around the grid and controls (#31)
+
+- GPUI tests, on the #29 fixture:
+  - Escape on the sort direction button, the favourite and a collection
+    checkbox returns focus to the grid, where Enter applies again.
+  - Review details focused, Right selects a wallpaper without a review: the
+    grid takes focus and Left still moves. Apply focused, a manual change
+    disables it: the grid takes focus and Right still moves.
+  - With a dialog open, a focused control inside it that disappears leaves
+    focus out of the grid behind the dialog.
+  - Space and Enter on the sort direction and Refresh buttons press them and
+    keep focus there; a mouse click presses them and returns focus to the
+    grid.
+  - New collection… pressed with Space or Enter: Escape, Enter on Create, and
+    an Enter held long enough to repeat each close the dialog with focus back
+    on the button, without opening it again. Clicked, the dialog returns focus
+    to the grid.
+  - An Enter released with Shift held ends its press, so the next Enter on
+    another button clicks it, and a Space overlapped by an Enter still clicks
+    on its own release.
+- What makes each test fail:
+  - On main, the four tests for the issue's items fail.
+  - Refocusing the grid behind an open dialog fails the dialog test.
+  - Letting a key-up click whatever has focus reopens the dialog after Enter
+    on Create. Recording focus again at a held key's repeat reopens it after
+    the held Enter. Keeping a press through a release with Shift held, or
+    tracking one press at a time, fails the last test.
+- On private headless Sway at 1280×800, with two synthetic reviewed items,
+  driven by a virtual keyboard, each check ran on main and with the fix:
+  - Ctrl+F and four Tabs focused the sort direction button. On main, the
+    first Space sorted descending and moved focus to the grid, so the second
+    did nothing. With the fix, the button kept its focus ring and the second
+    Space sorted ascending again.
+  - Morning focused, Escape: on main, Morning kept focus and Shift+Tab moved
+    to Evening. With the fix, the grid took focus and Shift+Tab moved to
+    Apply.
+  - Wallpaper playback… focused, Left selected the item that isn't
+    audio-reactive, so the button went away. On main, Right then did nothing
+    and Ctrl+F no longer focused search. With the fix, Right selected the
+    first item again and Ctrl+F focused search.
+  - New collection… focused, Space opened the dialog, and "Night" then Enter
+    created the collection with the selected item. On main, focus went to the
+    grid and Tab showed no focused control. With the fix, New collection… kept
+    its focus ring and no dialog opened again. Tab moved to Review details.
+
 ## Issue #7 local projects
 
 - Offline Rust tests cover image and video drafts, all four folder import
