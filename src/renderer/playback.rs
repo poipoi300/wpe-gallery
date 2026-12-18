@@ -632,14 +632,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn probe_only_runs_help_in_a_clean_environment_and_caps_output() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("renderer");
-        fs::write(&stub, "#!/bin/sh\n[ \"$*\" = '--help' ] && [ -z \"$HOME$WAYLAND_DISPLAY$DISPLAY$DBUS_SESSION_BUS_ADDRESS$PULSE_SERVER\" ] || exit 1\nprintf '  --volume  volume\\n'").unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+        let write = crate::renderer::test_support::write_executable;
+        write(
+            &stub,
+            "#!/bin/sh\n[ \"$*\" = '--help' ] && [ -z \"$HOME$WAYLAND_DISPLAY$DISPLAY$DBUS_SESSION_BUS_ADDRESS$PULSE_SERVER\" ] || exit 1\nprintf '  --volume  volume\\n'",
+        );
         assert!(probe_help(&stub).unwrap().volume);
-        fs::write(&stub, "#!/bin/sh\nexec head -c 65537 /dev/zero").unwrap();
+        write(&stub, "#!/bin/sh\nexec head -c 65537 /dev/zero");
         assert!(
             probe_help(&stub)
                 .unwrap_err()

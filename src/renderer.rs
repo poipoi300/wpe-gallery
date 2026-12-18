@@ -1266,6 +1266,39 @@ pub fn launch() -> Result<()> {
         anyhow::bail!("Linux renderer launch is unsupported on this platform")
     }
 }
+/// Helpers for tests that run programs they write.
+#[cfg(all(test, unix))]
+pub(crate) mod test_support {
+    use std::{io::Write, path::Path, process::Stdio};
+
+    /// Writes an executable through a child process, so this multithreaded
+    /// test process never holds it open for writing. A child that another
+    /// test forks shares every open descriptor until it execs, and running
+    /// a file still open for writing fails with "Text file busy".
+    pub(crate) fn write_executable(path: &Path, contents: &str) {
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(contents.as_bytes())
+            .unwrap();
+        let output = writer.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "writing {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -753,7 +753,7 @@ pub(crate) fn probe_with(launcher: Option<ProcessId>, tools: &Tools) -> Status {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
     // pactl snapshots captured from the real renderer on a private PipeWire
     // (docs/VALIDATION.md, issue #6 live audio). PIDs are from the test's PID
@@ -1294,8 +1294,7 @@ mod tests {
     }
 
     fn script(path: &Path, body: &str) {
-        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::renderer::test_support::write_executable(path, &format!("#!/bin/sh\n{body}\n"));
     }
 
     /// Stub tools serving the playing capture, and a process table with
