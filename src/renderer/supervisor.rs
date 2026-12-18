@@ -1208,6 +1208,20 @@ mod tests {
         wait_for(|| !alive(p));
     }
 
+    /// A real SIGTRAP counts like the wrapper's exit code 133. The stubs
+    /// below only use the exit code: a trapped stub goes through the
+    /// machine's crash handler, which can take seconds under load and leaves
+    /// a crash record for every run.
+    #[test]
+    fn a_trap_signal_counts_as_sigtrap() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let trapped = ExitStatus::from_raw(libc::SIGTRAP);
+        let message = before_presenting_message(trapped, true, false, &mut affected_diagnostic);
+        assert!(message.contains("upstream #628"), "{message}");
+        let message = before_presenting_message(trapped, false, false, &mut affected_diagnostic);
+        assert!(!message.contains("upstream #628"), "{message}");
+    }
+
     #[test]
     fn enriches_sigtrap_failure_only_for_web_plan_on_affected_renderer() {
         let dir = tempfile::tempdir().unwrap();
@@ -1228,7 +1242,7 @@ mod tests {
                     generation,
                     request_id,
                     true,
-                    format!("echo $$ > pid-{generation}; kill -TRAP $$"),
+                    format!("echo $$ > pid-{generation}; exit 133"),
                     None,
                 ),
             },
@@ -1287,14 +1301,7 @@ mod tests {
         let non_web_err = run(
             || None,
             |generation, request_id, _| {
-                fake_with_script(
-                    d,
-                    generation,
-                    request_id,
-                    false,
-                    "kill -TRAP $$".into(),
-                    None,
-                )
+                fake_with_script(d, generation, request_id, false, "exit 133".into(), None)
             },
             poll(Vec::new),
             |_| {},
@@ -1329,14 +1336,7 @@ mod tests {
         let ok_renderer_err = run(
             || None,
             |generation, request_id, _| {
-                fake_with_script(
-                    d,
-                    generation,
-                    request_id,
-                    true,
-                    "kill -TRAP $$".into(),
-                    None,
-                )
+                fake_with_script(d, generation, request_id, true, "exit 133".into(), None)
             },
             poll(Vec::new),
             |_| {},
