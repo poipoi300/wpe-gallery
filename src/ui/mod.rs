@@ -385,6 +385,10 @@ impl Render for Gallery {
             self.renders += 1;
         }
         self.sync_property_widgets(window, cx);
+        // The focus path comes from the last drawn frame; the first has none.
+        if self.frame > 0 {
+            self.inspector_scroll.follow(window, cx);
+        }
         self.frame += 1;
         self.cancel_offscreen_thumbnails();
         let viewport = window.viewport_size();

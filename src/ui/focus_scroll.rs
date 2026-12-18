@@ -107,6 +107,12 @@ impl FocusScroll {
             )
     }
 
+    /// Makes the next `follow` scroll to the focused target even if focus
+    /// stays where it was, for a command that moves focus to a control.
+    pub(crate) fn reveal(&self) {
+        self.followed.take();
+    }
+
     /// Scrolls the focused target into view once per focus change. Call it
     /// while rendering the area.
     pub(crate) fn follow(&self, window: &mut Window, cx: &mut App) {

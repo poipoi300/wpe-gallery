@@ -142,6 +142,8 @@ struct Gallery {
     renderer_gaps: renderer::capabilities::RendererGaps,
     renderer_probe_task: Option<Task<()>>,
     renderer_gaps_task: Option<Task<()>>,
+    /// Keeps the focused inspector control in view.
+    inspector_scroll: ui::focus_scroll::FocusScroll,
     #[cfg(test)]
     renders: usize,
 }
@@ -358,6 +360,7 @@ impl Gallery {
             renderer_gaps: Default::default(),
             renderer_probe_task: None,
             renderer_gaps_task: None,
+            inspector_scroll: ui::focus_scroll::FocusScroll::new("inspector-body"),
             #[cfg(test)]
             renders: 0,
         };
@@ -2505,6 +2508,149 @@ mod tests {
         cx.run_until_parked();
         assert!(view.debug_bounds("steam-download-state").is_none());
         assert!(view.debug_bounds("steam-update-hint").is_none());
+    }
+
+    /// Issue #25: keyboard focus inside the inspector body scrolls it into view.
+    #[gpui::test]
+    fn inspector_keeps_focused_controls_in_view(cx: &mut TestAppContext) {
+        use gpui::{px, size};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut item = wallpaper("1001");
+        item.audio_reactive = true;
+        item.description = "A long description. ".repeat(20);
+        item.properties = serde_json::json!({
+            "visible": {"type": "bool", "text": "Visible", "value": true},
+            "speed": {"type": "slider", "text": "Speed", "min": 0, "max": 10, "value": 5},
+            "mode": {"type": "combo", "text": "Mode", "value": 0,
+                     "options": [{"value": 0, "label": "Calm"}, {"value": 1, "label": "Busy"}]},
+            "tint": {"type": "color", "text": "Tint", "value": "1 0 0"},
+        });
+        // A saved override shows the Reset all / Save row.
+        let env = test_env(tmp.path());
+        properties::save(
+            &env.properties_path,
+            "1001",
+            &item.properties,
+            &[("speed".to_owned(), serde_json::json!(7))].into(),
+            &Default::default(),
+        )
+        .unwrap();
+        let (window, gallery) = open_gallery(cx, vec![item], Vec::new(), Some(0), env);
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| {
+                    g.listen(receiver, None, cx);
+                    for name in ["Evening", "Morning"] {
+                        g.collections
+                            .collections
+                            .insert(name.into(), Default::default());
+                    }
+                });
+            })
+            .unwrap();
+        let review = safety::Review {
+            verdict: safety::Verdict::Safe,
+            reviewed: "2026-12-17".into(),
+            reviewer: "Synthetic".into(),
+            notes: "Fixture".into(),
+            content_hash: "0".repeat(64),
+        };
+        sender
+            .unbounded_send(Update::Item(
+                0,
+                safety::Status {
+                    review: Some(review),
+                    ..safe()
+                },
+            ))
+            .unwrap();
+        sender.unbounded_send(Update::Complete).unwrap();
+        cx.run_until_parked();
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.simulate_resize(size(px(1080.), px(480.)));
+        view.run_until_parked();
+        // Far shorter than the preview, fields, collections, properties,
+        // description and review, so reaching them all in view needs scrolling.
+        let area = view.debug_bounds("inspector-body").unwrap();
+        assert!(area.size.height < px(380.), "{area:?}");
+        // Backward from the grid into the inspector, around and back again.
+        let mut reached =
+            tab_through_area(&mut view, "shift-tab", "inspector-body", 60, |_, _| None);
+        reached.extend(tab_through_area(
+            &mut view,
+            "tab",
+            "inspector-body",
+            60,
+            |_, _| None,
+        ));
+        let mut expected = vec![
+            "inspector/favourite",
+            "inspector/workshop-links",
+            "inspector/collection-Evening",
+            "inspector/collection-Morning",
+            "inspector/new-collection",
+            "inspector/properties",
+            "inspector/property-row/visible",
+            "inspector/property-row/speed",
+            "inspector/property-row/mode",
+            "inspector/property-row/tint",
+            "inspector/property-actions",
+            "inspector/review",
+        ];
+        if cfg!(target_os = "linux") {
+            expected.push("inspector/playback");
+        }
+        for name in expected {
+            assert!(
+                reached.iter().any(|r| r == name),
+                "{name} never focused: {reached:?}"
+            );
+        }
+
+        // A click on a row's label, not a control, leaves the scroll alone.
+        let row = (0..60)
+            .find_map(|_| {
+                view.simulate_keystrokes("shift-tab");
+                view.run_until_parked();
+                view.update(|window, _| ui::focus_scroll::focused_target(window))
+                    .filter(|(name, _)| name == "inspector/property-row/speed")
+            })
+            .expect("the Speed row takes focus")
+            .1;
+        view.simulate_keystrokes("escape");
+        view.run_until_parked();
+        let before = view.debug_bounds("audio-playback-link").unwrap().top();
+        view.simulate_click(
+            gpui::point(row.left() + px(6.), row.top() + px(8.)),
+            gpui::Modifiers::default(),
+        );
+        view.run_until_parked();
+        let after = view.debug_bounds("audio-playback-link").unwrap().top();
+        assert!((after - before).abs() < px(1.), "{before:?} -> {after:?}");
+
+        // F6 shows the first property row again after a wheel scroll moved
+        // it away, even though it already has focus.
+        let shown = |view: &mut VisualTestContext| {
+            let (_, row) = view
+                .update(|window, _| ui::focus_scroll::focused_target(window))
+                .unwrap();
+            let area = view.debug_bounds("inspector-body").unwrap();
+            row.top() >= area.top() && row.bottom() <= area.bottom()
+        };
+        view.simulate_keystrokes("f6");
+        view.run_until_parked();
+        assert!(shown(&mut view));
+        view.simulate_event(gpui::ScrollWheelEvent {
+            position: area.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-5000.))),
+            ..Default::default()
+        });
+        view.run_until_parked();
+        assert!(!shown(&mut view));
+        view.simulate_keystrokes("f6");
+        view.run_until_parked();
+        assert!(shown(&mut view), "F6 left the focused row out of view");
     }
 
     #[gpui::test]

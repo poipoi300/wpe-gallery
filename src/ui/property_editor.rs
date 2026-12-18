@@ -1,4 +1,4 @@
-use super::{EDGE, PEARL, WARN_FG, muted, section};
+use super::{EDGE, PEARL, WARN_FG, focus_scroll::FocusTarget, muted, section};
 use crate::{
     Gallery,
     library::Wallpaper,
@@ -298,6 +298,9 @@ impl Gallery {
         {
             self.property_editor.focus.focus(window);
             window.focus_next();
+            // Also when the row already had focus and was scrolled away.
+            self.inspector_scroll.reveal();
+            window.refresh();
         }
     }
 
@@ -398,13 +401,20 @@ impl Gallery {
         {
             return None;
         }
+        // The heading, not the whole section, takes focus: a click on a row's
+        // label would otherwise focus the tall section and scroll to its top.
         let section = v_flex()
             .id("wallpaper-properties")
-            .track_focus(&editor.focus.clone().tab_stop(true))
             .key_context("WallpaperProperties")
             .gap_3()
             .min_w_0()
-            .child(section("PROPERTIES"));
+            .child(
+                div()
+                    .focus_target("inspector/properties")
+                    .id("wallpaper-properties-heading")
+                    .track_focus(&editor.focus.clone().tab_stop(true))
+                    .child(section("PROPERTIES")),
+            );
         if let Err(error) = &editor.saved {
             return Some(
                 v_flex().child(
@@ -439,12 +449,10 @@ impl Gallery {
                     .text_xs(),
                 )
             })
-            .children(
-                widgets
-                    .rows
-                    .iter()
-                    .map(|row| self.property_row(row, &id, values, cx)),
-            )
+            .children(widgets.rows.iter().map(|row| {
+                self.property_row(row, &id, values, cx)
+                    .focus_target(format!("inspector/property-row/{}", row.definition.key))
+            }))
             .when(widgets.unsupported, |s| {
                 s.child(
                     muted(if item.kind.eq_ignore_ascii_case("scene") {
@@ -473,6 +481,7 @@ impl Gallery {
                     h_flex()
                         .flex_wrap()
                         .gap_2()
+                        .focus_target("inspector/property-actions")
                         .child(
                             Button::new("reset-properties")
                                 .small()
