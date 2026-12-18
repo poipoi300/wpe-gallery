@@ -113,8 +113,8 @@ The inspector fits the entire selected preview in an aspect-aware frame. A favou
 sit below metadata and collections. Each control has a visible default, and
 edited rows offer Reset. Save properties preserves choices for the wallpaper.
 The editor uses a hex field with a swatch for colors, step buttons next to
-sliders and plain path inputs for local files. F6 enters the controls and
-Escape returns focus to the gallery.
+sliders and plain path inputs for local files. F6 enters the controls;
+Escape, or Enter in a text field, returns focus to the gallery.
 
 Projects that declare audio processing show that declaration with a renderer
 compatibility hint. On Linux, the same group opens the existing Wallpaper

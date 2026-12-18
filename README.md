@@ -149,7 +149,7 @@ step buttons, and file inputs
 accept absolute paths to local files. The gallery checks chosen files when
 applying. Manifest file defaults are labels only in the editor.
 Press **F6** to focus the property controls, **Tab** to move between controls
-and **Escape** to return to the gallery.
+and **Escape**, or **Enter** in a text field, to return to the gallery.
 
 **Save properties** remembers the wallpaper's choices for later. **Apply**
 saves the choices and then requests the new assignment. If the renderer
