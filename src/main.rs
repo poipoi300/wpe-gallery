@@ -1362,7 +1362,10 @@ fn bind_gallery_keys(cx: &mut App) {
             FocusGrid,
             Some("(WallpaperProperties || WorkshopLink) && !PopupMenu"),
         ),
-        KeyBinding::new("enter", FocusGrid, Some("WallpaperProperties && Input")),
+        // Names joined by `&&` must sit on one element (`!` and `>` look along
+        // the focus path), and the Input is nested in the section, hence `>`.
+        // This outranks Kit's own Enter, so no InputEvent::PressEnter is sent.
+        KeyBinding::new("enter", FocusGrid, Some("WallpaperProperties > Input")),
         KeyBinding::new("enter", FocusGrid, Some("SearchInput && !Dialog")),
         KeyBinding::new("escape", ClearOrBlurSearch, Some("SearchInput && !Dialog")),
         KeyBinding::new("ctrl-d", ToggleFavourite, gallery_keys),
@@ -1783,8 +1786,20 @@ mod tests {
         let (window, gallery) = open_gallery(cx, vec![item], Vec::new(), Some(0), env.clone());
         mark_all_safe(cx, window, &gallery, 1);
         let mut view = VisualTestContext::from_window(window.into(), cx);
-        view.simulate_keystrokes("f6 ctrl-a");
-        view.simulate_keystrokes("i n v a l i d enter");
+        view.simulate_keystrokes("f6 ctrl-a i n v a l i d");
+        let grid_focused = |view: &mut VisualTestContext| {
+            window
+                .update(view, |_, window, cx| {
+                    gallery.read(cx).focus.is_focused(window)
+                })
+                .unwrap()
+        };
+        assert!(!grid_focused(&mut view));
+        view.simulate_keystrokes("enter");
+        assert!(
+            grid_focused(&mut view),
+            "Enter in a property field returns to the grid"
+        );
         gallery.read_with(&view, |g, _| {
             assert!(!g.busy);
             assert!(g.status.is_empty());
@@ -1805,11 +1820,7 @@ mod tests {
             properties::read(&env.properties_path).unwrap().get("1001"),
             Some(&values)
         );
-        window
-            .update(&mut view, |_, window, cx| {
-                assert!(gallery.read(cx).focus.is_focused(window));
-            })
-            .unwrap();
+        assert!(grid_focused(&mut view));
     }
 
     // Results produced on another thread while the window is idle must reach
