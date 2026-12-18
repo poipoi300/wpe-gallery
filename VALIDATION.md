@@ -476,6 +476,34 @@ settings.
   scroll position. Right and Left then open the other wallpaper at the top.
   Without the reset, Right left the body 1403 pixels down.
 
+### Enter and Tab on focused controls (#29)
+
+- A GPUI test gives the selected wallpaper a review, audio processing, two
+  collections and two displays. It checks that Enter applies and Tab moves to
+  the next display while the grid has focus. Then it presses Tab 40 times from
+  the Apply button. At every control, header and inspector alike, the test
+  checks that the keymap binds Enter to nothing that applies and Tab to
+  nothing that changes the display. It also checks that each Tab moves focus
+  and leaves the display alone, and that the walk reaches the header, the
+  favourite, Review details, Wallpaper playback, the Workshop links, each
+  collection and New collection….
+- A second test checks three things:
+  - Enter, Space and Enter on the favourite toggle it and keep focus there,
+    and a mouse click on it returns focus to the grid.
+  - Enter on a collection checkbox toggles it without applying.
+  - On the Apply button, Enter key-down doesn't apply and the key-up click
+    does.
+- What makes each test fail:
+  - Binding Enter or Tab back to the whole gallery fails both tests.
+  - Leaving the marker off the browsing pane fails the walk in the header.
+  - Refocusing the grid after a keyboard click on the favourite fails the
+    second test, and so does never refocusing it after a mouse click.
+- On private headless Sway at 1280×800 with synthetic items, F6 and three
+  Shift+Tab presses focused the Morning checkbox. On main, Enter toggled
+  Morning and also started Apply ("Applying…"). Tab left focus on Morning, so
+  Space toggled it back. With the fix, Enter only toggled Morning. Tab moved
+  to New collection…, and Space opened its dialog with Morning still checked.
+
 ## Issue #7 local projects
 
 - Offline Rust tests cover image and video drafts, all four folder import
