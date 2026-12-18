@@ -1,5 +1,6 @@
 use super::{
-    EDGE, INK, MUTED, WARN_BG, WARN_EDGE, WARN_FG, friendly_kind, muted, section, workshop,
+    EDGE, INK, MUTED, WARN_BG, WARN_EDGE, WARN_FG, focus_scroll::FocusTarget, friendly_kind, muted,
+    section, workshop,
 };
 use crate::{Gallery, browse};
 use gpui::{prelude::*, *};
@@ -165,7 +166,7 @@ impl Gallery {
                             let g_new = g_new.clone();
                             window.defer(cx, move |window, cx| {
                                 _ = g_new.update(cx, |this, cx| {
-                                    this.open_new_collection_dialog(None, window, cx);
+                                    this.new_collection_from_menu(window, cx);
                                 });
                             });
                         }),
@@ -445,20 +446,24 @@ impl Gallery {
             } else {
                 "Ascending (click for descending)"
             })
-            .on_click(cx.listener(|this, _, window, cx| {
+            // Space or Enter keeps focus here; a mouse click returns
+            // keyboard focus to the grid.
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                 this.toggle_sort_direction(cx);
-                this.focus.focus(window);
+                if !event.is_keyboard() {
+                    this.focus.focus(window);
+                }
             }));
 
-        h_flex()
-            .items_center()
-            .gap_1()
-            .child(sort_menu)
-            .child(dir_button)
+        h_flex().items_center().gap_1().child(sort_menu).child(
+            div()
+                .focus_target("header/sort-direction")
+                .child(dir_button),
+        )
     }
 
     fn refresh_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        Button::new("refresh-library")
+        let button = Button::new("refresh-library")
             .small()
             .icon(IconName::Redo2)
             .loading(self.refreshing)
@@ -467,10 +472,13 @@ impl Gallery {
             } else {
                 "Refresh installed wallpapers (Ctrl+R)"
             })
-            .on_click(cx.listener(|this, _, window, cx| {
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                 this.refresh_library(cx);
-                this.focus.focus(window);
-            }))
+                if !event.is_keyboard() {
+                    this.focus.focus(window);
+                }
+            }));
+        div().focus_target("header/refresh").child(button)
     }
 
     fn diagnostics_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {

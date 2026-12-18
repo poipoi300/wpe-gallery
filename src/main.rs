@@ -125,6 +125,10 @@ struct Gallery {
     focus: FocusHandle,
     search_input: Entity<InputState>,
     _search_subscription: Subscription,
+    /// The Enter and Space presses under way; see `Gallery::watch_focus`.
+    click_presses: Vec<ui::ClickPress>,
+    /// Focus-lost listener and key-down interceptor of `watch_focus`.
+    _focus_watch: [Subscription; 2],
     query: browse::Query,
     facets: browse::Facets,
     scope_counts: browse::ScopeCounts,
@@ -344,6 +348,8 @@ impl Gallery {
             focus: cx.focus_handle(),
             search_input,
             _search_subscription: search_subscription,
+            click_presses: Vec::new(),
+            _focus_watch: Self::watch_focus(window, cx),
             query: browse::Query::default(),
             facets: browse::Facets::default(),
             scope_counts: browse::ScopeCounts::default(),
@@ -372,6 +378,8 @@ impl Gallery {
         gallery.probe_renderer_compat(cx);
         cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
+            // A key released in another window never sends its key-up here.
+            this.click_presses.clear();
             this.sync_preview_animation(cx);
             if this.window_active {
                 this.reload_external_state(cx);
@@ -1362,10 +1370,21 @@ fn bind_gallery_keys(cx: &mut App) {
             FocusProperties,
             Some("Gallery && !Dialog && !PopupMenu"),
         ),
+        // Escape on any header or inspector control returns to the grid.
+        // The pane's binding excludes Input, so property-row fields keep
+        // their own.
         KeyBinding::new(
             "escape",
             FocusGrid,
-            Some("(WallpaperProperties || WorkshopLink) && !PopupMenu"),
+            Some(&format!(
+                "{} && !Input && !Dialog && !Popover && !PopupMenu",
+                ui::PANE
+            )),
+        ),
+        KeyBinding::new(
+            "escape",
+            FocusGrid,
+            Some("WallpaperProperties && !PopupMenu"),
         ),
         // Names joined by `&&` must sit on one element (`!` and `>` look along
         // the focus path), and the Input is nested in the section, hence `>`.
@@ -1719,16 +1738,24 @@ mod tests {
         count: usize,
         status: safety::Status,
     ) {
+        mark(cx, window, gallery, vec![status; count]);
+    }
+
+    /// Finishes verification with `statuses[i]` for item `i`.
+    fn mark(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        gallery: &Entity<Gallery>,
+        statuses: Vec<safety::Status>,
+    ) {
         let (sender, receiver) = futures::channel::mpsc::unbounded();
         window
             .update(cx, |_, _, cx| {
                 gallery.update(cx, |g, cx| g.listen(receiver, None, cx));
             })
             .unwrap();
-        for i in 0..count {
-            sender
-                .unbounded_send(Update::Item(i, status.clone()))
-                .unwrap();
+        for (i, status) in statuses.into_iter().enumerate() {
+            sender.unbounded_send(Update::Item(i, status)).unwrap();
         }
         sender.unbounded_send(Update::Complete).unwrap();
         cx.run_until_parked();
@@ -1738,6 +1765,11 @@ mod tests {
     /// key-up, which keystrokes alone omit.
     fn press(view: &mut VisualTestContext, key: &str) {
         view.simulate_keystrokes(key);
+        press_up(view, key);
+    }
+
+    /// Releases `key`.
+    fn press_up(view: &mut VisualTestContext, key: &str) {
         view.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse(key).unwrap(),
         });
@@ -1792,10 +1824,25 @@ mod tests {
         cx: &mut TestAppContext,
         dir: &std::path::Path,
     ) -> (VisualTestContext, Entity<Gallery>) {
+        inspector_fixture_with(cx, dir, Vec::new())
+    }
+
+    /// `inspector_fixture` with `more` safe, unreviewed wallpapers after the
+    /// first. Refresh finds the same library.
+    fn inspector_fixture_with(
+        cx: &mut TestAppContext,
+        dir: &std::path::Path,
+        more: Vec<library::Wallpaper>,
+    ) -> (VisualTestContext, Entity<Gallery>) {
         use gpui::{px, size};
         let mut item = wallpaper("1001");
         item.audio_reactive = true;
-        let (window, gallery) = open_gallery(cx, vec![item], Vec::new(), Some(0), test_env(dir));
+        let items: Vec<_> = std::iter::once(item).chain(more).collect();
+        let mut env = test_env(dir);
+        let library = items.clone();
+        env.scanner = Arc::new(move |_| (library.clone(), Vec::new()));
+        let count = items.len();
+        let (window, gallery) = open_gallery(cx, items, Vec::new(), Some(0), env);
         let reviewed = safety::Status {
             review: Some(safety::Review {
                 verdict: safety::Verdict::Safe,
@@ -1806,7 +1853,9 @@ mod tests {
             }),
             ..safe()
         };
-        mark_all(cx, window, &gallery, 1, reviewed);
+        let mut statuses = vec![safe(); count];
+        statuses[0] = reviewed;
+        mark(cx, window, &gallery, statuses);
         window
             .update(cx, |_, _, cx| {
                 gallery.update(cx, |g, cx| {
@@ -2485,14 +2534,13 @@ mod tests {
             assert!(gallery.read(cx).focus.is_focused(window));
         });
 
-        // Open New collection dialog while focus is NOT on gallery (e.g., simulating Scope menu):
-        // after Escape closes the dialog, focus must return to Gallery.focus so shortcuts work!
+        // The scope menu's New collection…, here with the search box
+        // focused: closing the dialog returns focus to the grid, so the
+        // shortcuts work.
         vcx.update(|window, cx| {
             let search = gallery.read(cx).search_input.clone();
             search.update(cx, |s, cx| s.focus(window, cx));
-            gallery.update(cx, |g, cx| {
-                g.open_new_collection_dialog(Some("1001".into()), window, cx);
-            });
+            gallery.update(cx, |g, cx| g.new_collection_from_menu(window, cx));
         });
         vcx.run_until_parked();
         // Type collection name and confirm with Enter
@@ -2500,11 +2548,16 @@ mod tests {
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             let g = gallery.read(cx);
-            assert!(g.collections.in_collection("Calm", "1001"));
+            assert!(g.collections.collections.contains_key("Calm"));
             assert!(
                 g.focus.is_focused(window),
                 "focus must return to Gallery after closing collection dialog"
             );
+        });
+        vcx.update(|_, cx| {
+            gallery.update(cx, |g, cx| {
+                g.toggle_collection_membership("Calm", "1001", cx)
+            });
         });
 
         // Open Rename dialog and cancel via Escape -> focus still returns to Gallery.focus
@@ -3089,6 +3142,255 @@ mod tests {
         assert!(
             took_apply(&mut view, &gallery),
             "Enter on the Apply button did not apply"
+        );
+    }
+
+    /// Whether the grid holds keyboard focus.
+    fn grid_focused(view: &mut VisualTestContext, gallery: &Entity<Gallery>) -> bool {
+        view.update(|window, cx| gallery.read(cx).focus.is_focused(window))
+    }
+
+    /// Issue #31: Escape on a focused header or inspector control, button or
+    /// checkbox, returns focus to the grid, where Enter applies again.
+    #[gpui::test]
+    fn escape_returns_focus_from_controls_to_the_grid(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        for name in [
+            "header/sort-direction",
+            "inspector/favourite",
+            "inspector/collection-Evening",
+        ] {
+            shift_tab_to(&mut view, &gallery, name);
+            press(&mut view, "escape");
+            assert!(
+                grid_focused(&mut view, &gallery),
+                "Escape left focus on {name}"
+            );
+        }
+        press(&mut view, "enter");
+        assert!(
+            took_apply(&mut view, &gallery),
+            "Enter after Escape did not apply"
+        );
+    }
+
+    /// Issue #31: when the focused control stops being drawn, the grid takes
+    /// focus, so the gallery shortcuts keep working. Review details goes away
+    /// when Right selects an unreviewed wallpaper, and Apply is disabled
+    /// while a change is applying.
+    #[gpui::test]
+    fn grid_takes_focus_from_a_control_that_disappears(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture_with(cx, tmp.path(), vec![wallpaper("1002")]);
+        let selected = |view: &mut VisualTestContext| {
+            view.update(|_, cx| {
+                let gallery = gallery.read(cx);
+                gallery.items[gallery.selected].id.clone()
+            })
+        };
+        view.update(|_, cx| assert_eq!(gallery.read(cx).visible, vec![0, 1]));
+
+        shift_tab_to(&mut view, &gallery, "inspector/review");
+        press(&mut view, "right");
+        assert_eq!(selected(&mut view), "1002");
+        assert!(
+            grid_focused(&mut view, &gallery),
+            "focus stayed on the vanished Review details"
+        );
+        press(&mut view, "left");
+        assert_eq!(selected(&mut view), "1001", "Left no longer moves");
+
+        shift_tab_to(&mut view, &gallery, "inspector/apply");
+        // A manual change under way, with no automatic Apply to queue behind,
+        // disables Apply.
+        view.update(|_, cx| {
+            gallery.update(cx, |g, cx| {
+                g.busy = true;
+                g.automation.in_flight = false;
+                cx.notify();
+            });
+        });
+        view.run_until_parked();
+        assert!(
+            grid_focused(&mut view, &gallery),
+            "focus stayed on the disabled Apply button"
+        );
+        press(&mut view, "right");
+        assert_eq!(selected(&mut view), "1002", "Right no longer moves");
+    }
+
+    /// Issue #31: while a dialog is open, a control in it that disappears
+    /// leaves focus out of the grid behind the dialog.
+    #[gpui::test]
+    fn grid_stays_unfocused_behind_a_dialog(cx: &mut TestAppContext) {
+        use gpui::{InteractiveElement, ParentElement, div, prelude::FluentBuilder};
+        use gpui_component::WindowExt;
+        use std::{cell::Cell, rc::Rc};
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let shown = Rc::new(Cell::new(true));
+        let control = view.update(|window, cx| {
+            let control = cx.focus_handle();
+            let (shown, tracked) = (shown.clone(), control.clone());
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog.child(
+                    div()
+                        .when(shown.get(), |d| d.track_focus(&tracked))
+                        .child("Control"),
+                )
+            });
+            control
+        });
+        view.run_until_parked();
+        view.update(|window, _| control.focus(window));
+        view.run_until_parked();
+        shown.set(false);
+        view.update(|window, _| window.refresh());
+        view.run_until_parked();
+        assert!(view.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(
+            !grid_focused(&mut view, &gallery),
+            "the grid took focus behind the dialog"
+        );
+    }
+
+    /// Issue #31: Space and Enter on the sort direction and Refresh buttons
+    /// press them and keep focus there; a mouse click presses them and
+    /// returns focus to the grid.
+    #[gpui::test]
+    fn header_buttons_keep_keyboard_focus(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        type State = fn(&Gallery) -> u64;
+        let buttons: [(&str, State); 2] = [
+            ("header/sort-direction", |g| {
+                u64::from(g.prefs.sort_descending)
+            }),
+            ("header/refresh", |g| g.refresh_generation),
+        ];
+        for (name, state) in buttons {
+            let read = |view: &mut VisualTestContext| view.update(|_, cx| state(gallery.read(cx)));
+            let bounds = shift_tab_to(&mut view, &gallery, name);
+            for key in ["space", "enter"] {
+                let was = read(&mut view);
+                press(&mut view, key);
+                assert_ne!(read(&mut view), was, "{key} did not press {name}");
+                assert_eq!(
+                    focused_name(&mut view).as_deref(),
+                    Some(name),
+                    "{key} moved focus off {name}"
+                );
+            }
+            assert!(!took_apply(&mut view, &gallery), "a key on {name} applied");
+            let was = read(&mut view);
+            view.simulate_click(bounds.center(), gpui::Modifiers::default());
+            view.run_until_parked();
+            assert_ne!(read(&mut view), was, "a click did not press {name}");
+            assert!(
+                grid_focused(&mut view, &gallery),
+                "a click on {name} left focus off the grid"
+            );
+        }
+    }
+
+    /// Issue #31: an Enter released with Shift held ends its press, so the
+    /// next Enter clicks; and a Space press overlapped by an Enter still
+    /// clicks on its own release.
+    #[gpui::test]
+    fn click_keys_track_each_press(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let refreshes =
+            |view: &mut VisualTestContext| view.update(|_, cx| gallery.read(cx).refresh_generation);
+        let descending = |view: &mut VisualTestContext| {
+            view.update(|_, cx| gallery.read(cx).prefs.sort_descending)
+        };
+
+        shift_tab_to(&mut view, &gallery, "header/sort-direction");
+        view.simulate_keystrokes("enter");
+        press_up(&mut view, "shift-enter");
+        assert!(!descending(&mut view), "a Shift+Enter release clicked");
+        shift_tab_to(&mut view, &gallery, "header/refresh");
+        let was = refreshes(&mut view);
+        press(&mut view, "enter");
+        assert_ne!(
+            refreshes(&mut view),
+            was,
+            "Enter after a Shift release did not click"
+        );
+
+        let was = refreshes(&mut view);
+        view.simulate_keystrokes("space enter");
+        press_up(&mut view, "space");
+        assert_ne!(
+            refreshes(&mut view),
+            was,
+            "the overlapped Space did not click"
+        );
+        press_up(&mut view, "enter");
+    }
+
+    /// Issue #31: the New collection dialog, opened from the keyboard,
+    /// returns focus to New collection… when it closes, by Escape or by
+    /// Enter in its name field. That Enter's key-up must not click the
+    /// button again. Opened by a mouse click, it returns focus to the grid.
+    #[gpui::test]
+    fn new_collection_dialog_returns_focus_to_its_button(cx: &mut TestAppContext) {
+        use gpui_component::WindowExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let button = "inspector/new-collection";
+        let open =
+            |view: &mut VisualTestContext| view.update(|window, cx| window.has_active_dialog(cx));
+
+        shift_tab_to(&mut view, &gallery, button);
+        press(&mut view, "space");
+        assert!(open(&mut view), "Space did not open the dialog");
+        press(&mut view, "escape");
+        assert!(!open(&mut view), "Escape did not close the dialog");
+        assert_eq!(focused_name(&mut view).as_deref(), Some(button));
+
+        press(&mut view, "enter");
+        assert!(open(&mut view), "Enter did not open the dialog");
+        view.simulate_keystrokes("N i g h t");
+        press(&mut view, "enter");
+        view.update(|_, cx| {
+            assert!(gallery.read(cx).collections.in_collection("Night", "1001"));
+        });
+        assert!(!open(&mut view), "Enter on Create left a dialog open");
+        assert_eq!(focused_name(&mut view).as_deref(), Some(button));
+
+        // Held long enough to repeat, the Enter is still one press that
+        // began in the name field.
+        press(&mut view, "enter");
+        view.simulate_keystrokes("D a w n enter");
+        view.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            is_held: true,
+        });
+        press_up(&mut view, "enter");
+        view.update(|_, cx| {
+            assert!(gallery.read(cx).collections.in_collection("Dawn", "1001"));
+        });
+        assert!(
+            !open(&mut view),
+            "a held Enter on Create reopened the dialog"
+        );
+        assert_eq!(focused_name(&mut view).as_deref(), Some(button));
+
+        // The new checkbox may have moved the button: take its bounds now.
+        let bounds = view
+            .update(|window, _| ui::focus_scroll::focused_target(window))
+            .unwrap()
+            .1;
+        view.simulate_click(bounds.center(), gpui::Modifiers::default());
+        view.run_until_parked();
+        assert!(open(&mut view), "a click did not open the dialog");
+        press(&mut view, "escape");
+        assert!(
+            grid_focused(&mut view, &gallery),
+            "the dialog opened by a click returned focus off the grid"
         );
     }
 

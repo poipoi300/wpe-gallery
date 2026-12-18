@@ -452,7 +452,12 @@ impl Gallery {
                     .small()
                     .icon(IconName::Plus)
                     .label("New collection…")
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    // Opened by Space or Enter, the dialog returns focus
+                    // here when it closes; opened by a click, to the grid.
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if !event.is_keyboard() {
+                            this.focus.focus(window);
+                        }
                         this.open_new_collection_dialog(Some(initial_id.clone()), window, cx);
                     })),
             ),

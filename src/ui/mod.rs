@@ -16,7 +16,7 @@ use super::*;
 use crate::preferences::{MAX_SIDEBAR, MIN_SIDEBAR, ThumbnailSize};
 use gpui::prelude::*;
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Root, Sizable, StyledExt, Theme, ThemeMode,
+    ActiveTheme, Icon, IconName, Root, Sizable, StyledExt, Theme, ThemeMode, WindowExt,
     button::Button,
     h_flex,
     label::Label,
@@ -38,7 +38,8 @@ pub(super) const WARN_EDGE: u32 = 0x665647;
 /// Key context of the browsing and inspector panes. The grid's focus handle
 /// sits on the root above them, so focus inside a pane is on a control.
 /// `bind_gallery_keys` runs Enter and Tab as grid shortcuts only outside this
-/// context: any new focusable area outside the panes needs it too.
+/// context, and Escape returns to the grid only inside it: any new focusable
+/// area outside the panes needs it too.
 pub(super) const PANE: &str = "GalleryPane";
 
 pub(crate) fn init(cx: &mut App) {
@@ -382,6 +383,82 @@ impl Gallery {
             browse::Scope::All => container.child(muted(self.verification.empty_message(true))),
         }
     }
+
+    /// Keeps keyboard focus where the gallery shortcuts reach it.
+    ///
+    /// When the focused control stops being drawn (Review details for an
+    /// unreviewed wallpaper, Apply while a change is applying), the grid
+    /// takes focus, unless a dialog or sheet is open: focus is theirs then.
+    ///
+    /// gpui clicks the focused element on the key-up of Enter or Space. This
+    /// records which element had focus at the first key-down of each press,
+    /// so the key-up clicks only that one ([`Gallery::drop_moved_click_key`]).
+    /// A dialog that Enter closes on key-down hands focus back to the button
+    /// that opened it, and the key-up would otherwise open the dialog again.
+    /// Key repeats while the key is held belong to the same press, and Enter
+    /// and Space are tracked apart.
+    pub(crate) fn watch_focus(window: &mut Window, cx: &mut Context<Self>) -> [Subscription; 2] {
+        let lost = cx.on_focus_lost(window, |this, window, cx| {
+            if !window.has_active_dialog(cx) && !window.has_active_sheet(cx) {
+                this.focus.focus(window);
+            }
+        });
+        let gallery = cx.entity().downgrade();
+        let home = window.window_handle();
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            let key = &event.keystroke;
+            if window.window_handle() != home || !is_click_key(key) {
+                return;
+            }
+            let focus = window.focused(cx).map(|handle| handle.downgrade());
+            _ = gallery.update(cx, |this, _| {
+                if !this.click_presses.iter().any(|press| press.key == key.key) {
+                    this.click_presses.push(ClickPress {
+                        key: key.key.clone(),
+                        focus,
+                    });
+                }
+            });
+        });
+        [lost, keys]
+    }
+
+    /// Stops the key-up click of an Enter or Space whose press began on
+    /// another element; see [`Gallery::watch_focus`].
+    fn drop_moved_click_key(
+        &mut self,
+        event: &KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = &event.keystroke;
+        // Any release ends the press, even one with a modifier now held,
+        // which clicks nothing.
+        let press = self
+            .click_presses
+            .iter()
+            .position(|press| press.key == key.key)
+            .map(|at| self.click_presses.swap_remove(at));
+        if !is_click_key(key) {
+            return;
+        }
+        let pressed = press.and_then(|press| press.focus?.upgrade());
+        if pressed != window.focused(cx) {
+            window.prevent_default();
+        }
+    }
+}
+
+/// An Enter or Space press: its key and the element focused when it went
+/// down.
+pub(crate) struct ClickPress {
+    key: String,
+    focus: Option<WeakFocusHandle>,
+}
+
+/// Enter or Space without modifiers: the keys that click a focused element.
+fn is_click_key(keystroke: &Keystroke) -> bool {
+    matches!(keystroke.key.as_str(), "enter" | "space") && !keystroke.modifiers.modified()
 }
 
 impl Render for Gallery {
@@ -556,6 +633,7 @@ impl Render for Gallery {
             .relative()
             .track_focus(&self.focus)
             .key_context("Gallery")
+            .capture_key_up(cx.listener(Self::drop_moved_click_key))
             .size_full()
             .bg(rgb(0x161717))
             .font_family("Inter")
