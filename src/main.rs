@@ -3640,6 +3640,45 @@ mod tests {
         assert_eq!(focused_outside_popups(&mut view).as_deref(), Some(gear));
     }
 
+    /// Whether keyboard focus is inside an open popup whose key context
+    /// contains `popup` (`"PopupMenu"` or `"Popover"`). A menu sits in a
+    /// popover too.
+    fn focus_in(view: &mut VisualTestContext, popup: &str) -> bool {
+        view.update(|window, _| {
+            window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains(popup))
+        })
+    }
+
+    /// Issue #32: a mouse press on the Filters trigger while the scope menu
+    /// is open closes the menu and opens Filters, which keeps focus, so
+    /// Escape closes it.
+    #[gpui::test]
+    fn a_popover_opened_as_a_menu_closes_keeps_focus(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let in_popover = |view: &mut VisualTestContext| {
+            focus_in(view, "Popover") && !focus_in(view, "PopupMenu")
+        };
+        let scope = shift_tab_to(&mut view, &gallery, "header/scope-menu");
+        let filters = shift_tab_to(&mut view, &gallery, "header/filters");
+        view.simulate_click(scope.center(), Modifiers::default());
+        view.run_until_parked();
+        assert_eq!(
+            focused_outside_popups(&mut view),
+            None,
+            "the scope menu did not open"
+        );
+        view.simulate_click(filters.center(), Modifiers::default());
+        view.run_until_parked();
+        assert!(in_popover(&mut view), "Filters did not take focus");
+        press(&mut view, "escape");
+        assert!(!in_popover(&mut view), "Escape did not close Filters");
+    }
+
     /// Issue #31: the New collection dialog, opened from the keyboard,
     /// returns focus to New collection… when it closes, by Escape or by
     /// Enter in its name field. That Enter's key-up must not click the

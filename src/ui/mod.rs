@@ -535,7 +535,8 @@ impl Gallery {
     /// Sets up `menu`, a header or inspector menu that `gallery` builds.
     /// The menu returns focus to its opener when it closes. Closed by mouse,
     /// with a choice or without, it sends focus on to the grid, unless the
-    /// choice opened a dialog: that dialog has focus then.
+    /// choice opened a dialog or the press focused something else, such as
+    /// another popover: that keeps focus then.
     pub(crate) fn focus_menu(
         gallery: &Entity<Self>,
         menu: PopupMenu,
@@ -544,10 +545,17 @@ impl Gallery {
     ) -> PopupMenu {
         let weak = gallery.downgrade();
         let this = cx.entity();
+        let opener = gallery.read(cx).opener();
+        let returned = opener.downgrade();
         // Kit emits DismissEvent, then focuses the opener; subscribers run
-        // after both, and after a dialog that the choice deferred.
+        // after both, after a dialog that the choice deferred, and after
+        // the rest of the press that closed the menu.
         cx.subscribe_in(&this, window, move |_, _, _: &DismissEvent, window, cx| {
             if window.has_active_dialog(cx) {
+                return;
+            }
+            let focused = window.focused(cx).map(|handle| handle.downgrade());
+            if focused.is_some_and(|focused| focused != returned) {
                 return;
             }
             _ = weak.update(cx, |gallery, _| {
@@ -557,7 +565,7 @@ impl Gallery {
             });
         })
         .detach();
-        menu.action_context(gallery.read(cx).opener())
+        menu.action_context(opener)
     }
 
     /// The click handler of a menu item of `gallery` that runs `choose`.
