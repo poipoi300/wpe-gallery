@@ -3331,6 +3331,95 @@ mod tests {
         press_up(&mut view, "enter");
     }
 
+    /// Issue #32 review of #31: a key-up goes only along the focus path, so
+    /// with focus on nothing, or on a dialog control that is no longer
+    /// drawn, the gallery never sees it. Such a press must not stay
+    /// recorded and swallow the next click of its key.
+    #[gpui::test]
+    fn presses_whose_key_up_misses_the_gallery_end(cx: &mut TestAppContext) {
+        use gpui::{InteractiveElement, ParentElement, div, prelude::FluentBuilder};
+        use gpui_component::WindowExt;
+        use std::{cell::Cell, rc::Rc};
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let refreshes =
+            |view: &mut VisualTestContext| view.update(|_, cx| gallery.read(cx).refresh_generation);
+
+        // A dialog control focused, then no longer drawn.
+        let shown = Rc::new(Cell::new(true));
+        let control = view.update(|window, cx| {
+            let control = cx.focus_handle();
+            let (shown, tracked) = (shown.clone(), control.clone());
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog.child(
+                    div()
+                        .when(shown.get(), |d| d.track_focus(&tracked))
+                        .child("Control"),
+                )
+            });
+            control
+        });
+        view.run_until_parked();
+        view.update(|window, _| control.focus(window));
+        view.run_until_parked();
+        // Down while the control is drawn, up after it went away.
+        view.simulate_keystrokes("space");
+        shown.set(false);
+        view.update(|window, _| window.refresh());
+        view.run_until_parked();
+        press_up(&mut view, "space");
+        // Down and up with the control gone.
+        press(&mut view, "enter");
+        view.update(|window, cx| window.close_dialog(cx));
+        view.run_until_parked();
+
+        shift_tab_to(&mut view, &gallery, "header/refresh");
+        for key in ["space", "enter"] {
+            let was = refreshes(&mut view);
+            press(&mut view, key);
+            assert_ne!(refreshes(&mut view), was, "{key} on Refresh did not click");
+        }
+
+        // Nothing focused behind an open dialog.
+        view.update(|window, cx| window.open_dialog(cx, |dialog, _, _| dialog.title("Blur")));
+        view.run_until_parked();
+        view.update(|window, _| window.blur());
+        view.run_until_parked();
+        press(&mut view, "enter");
+        view.update(|window, cx| window.close_dialog(cx));
+        view.run_until_parked();
+        shift_tab_to(&mut view, &gallery, "header/refresh");
+        let was = refreshes(&mut view);
+        press(&mut view, "enter");
+        assert_ne!(
+            refreshes(&mut view),
+            was,
+            "Enter on Refresh after a blurred press did not click"
+        );
+    }
+
+    /// Issue #32 review of #31: a press is the element focused at its
+    /// key-down, whatever modifiers it began with. Shift+Enter down on
+    /// Refresh, Shift up, Enter up clicks Refresh, as gpui does on its own.
+    #[gpui::test]
+    fn a_press_begun_with_shift_clicks_on_a_plain_release(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let refreshes =
+            |view: &mut VisualTestContext| view.update(|_, cx| gallery.read(cx).refresh_generation);
+        shift_tab_to(&mut view, &gallery, "header/refresh");
+        for key in ["enter", "space"] {
+            let was = refreshes(&mut view);
+            view.simulate_keystrokes(&format!("shift-{key}"));
+            press_up(&mut view, key);
+            assert_ne!(
+                refreshes(&mut view),
+                was,
+                "{key} released after Shift did not click"
+            );
+        }
+    }
+
     /// Issue #31: the New collection dialog, opened from the keyboard,
     /// returns focus to New collection… when it closes, by Escape or by
     /// Enter in its name field. That Enter's key-up must not click the

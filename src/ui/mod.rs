@@ -396,9 +396,17 @@ impl Gallery {
     /// A dialog that Enter closes on key-down hands focus back to the button
     /// that opened it, and the key-up would otherwise open the dialog again.
     /// Key repeats while the key is held belong to the same press, and Enter
-    /// and Space are tracked apart.
+    /// and Space are tracked apart. A press counts whatever modifiers it
+    /// began with: gpui clicks on any release without them.
+    ///
+    /// A key-up travels only along the focus path, so it reaches the gallery
+    /// only while focus is inside it. A press that begins with focus
+    /// elsewhere (on nothing, or on a control no longer drawn) is not
+    /// recorded, and losing focus ends every press under way: their key-ups
+    /// would never come, and the next press of that key would be dropped.
     pub(crate) fn watch_focus(window: &mut Window, cx: &mut Context<Self>) -> [Subscription; 2] {
         let lost = cx.on_focus_lost(window, |this, window, cx| {
+            this.click_presses.clear();
             if !window.has_active_dialog(cx) && !window.has_active_sheet(cx) {
                 this.focus.focus(window);
             }
@@ -407,15 +415,17 @@ impl Gallery {
         let home = window.window_handle();
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
             let key = &event.keystroke;
-            if window.window_handle() != home || !is_click_key(key) {
+            if window.window_handle() != home || !is_click_key_name(&key.key) {
                 return;
             }
-            let focus = window.focused(cx).map(|handle| handle.downgrade());
-            _ = gallery.update(cx, |this, _| {
-                if !this.click_presses.iter().any(|press| press.key == key.key) {
+            let focus = window.focused(cx);
+            _ = gallery.update(cx, |this, cx| {
+                if this.focus.contains_focused(window, cx)
+                    && !this.click_presses.iter().any(|press| press.key == key.key)
+                {
                     this.click_presses.push(ClickPress {
                         key: key.key.clone(),
-                        focus,
+                        focus: focus.map(|handle| handle.downgrade()),
                     });
                 }
             });
@@ -458,7 +468,12 @@ pub(crate) struct ClickPress {
 
 /// Enter or Space without modifiers: the keys that click a focused element.
 fn is_click_key(keystroke: &Keystroke) -> bool {
-    matches!(keystroke.key.as_str(), "enter" | "space") && !keystroke.modifiers.modified()
+    is_click_key_name(&keystroke.key) && !keystroke.modifiers.modified()
+}
+
+/// Enter or Space, the keys whose presses `watch_focus` records.
+fn is_click_key_name(key: &str) -> bool {
+    matches!(key, "enter" | "space")
 }
 
 impl Render for Gallery {
