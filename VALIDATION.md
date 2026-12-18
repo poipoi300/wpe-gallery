@@ -549,6 +549,53 @@ settings.
     grid and Tab showed no focused control. With the fix, New collection… kept
     its focus ring and no dialog opened again. Tab moved to Review details.
 
+### Keyboard focus after menus, popovers and dialogs (#32)
+
+- GPUI tests, on the #29 fixture:
+  - Scope menu, opened by a click on its trigger after Shift+Tab reached it:
+    Down, Down, Enter shows Favourites and returns focus to the trigger,
+    without applying. Escape also returns there. A click on All wallpapers,
+    or a second click on the trigger that closes the menu, returns focus to
+    the grid.
+  - Filters, opened the same way: Escape returns focus to the trigger;
+    closed by a second click on the trigger, focus goes to the grid.
+  - With a collection shown, Rename collection… chosen with Enter: Escape on
+    the dialog returns focus to the scope trigger. Delete collection…
+    chosen by a click: Escape returns focus to the grid.
+  - Gallery settings, opened by a click on the gear after Shift+Tab reached
+    it: Tab and Space reach Local projects…, and Escape on its dialog returns
+    focus to the gear.
+  - A press whose key-up can't reach the gallery (focus on a dialog control
+    that went away, or on nothing behind a dialog) does not swallow the next
+    Space or Enter on Refresh.
+  - Shift+Enter or Shift+Space down on Refresh, Shift up, then the key up
+    clicks Refresh, as gpui does on its own.
+- What makes each test fail:
+  - On main, all six fail.
+  - Not sending focus to the grid when a menu closes by mouse, before a
+    dialog opened by mouse, or after a popover closed by mouse fails the
+    scope menu, dialog and Filters tests in turn. Without the window mouse
+    listener all three fail. Sending a popover closed by keyboard to the
+    grid fails the Filters and settings tests, and focusing the grid again
+    in `open_local_projects` fails the settings test.
+- On private headless Sway at 1280×800, with two synthetic reviewed items,
+  driven by a virtual keyboard and a virtual pointer, each check ran on main
+  and with the fix:
+  - Ctrl+F and Tab focused the scope trigger; a click opened it; Down, Down,
+    Enter showed Favourites. With the fix, the trigger kept its focus ring
+    and Tab moved to Filters. On main, no control showed focus.
+  - A click opened Filters; Escape closed it. With the fix, Filters showed
+    its focus ring and Tab moved to the sort menu. On main, no control
+    showed focus.
+  - A click on All wallpapers in the scope menu: on both, Left then moved
+    the grid selection.
+  - Ctrl+F and Tab focused the scope trigger, then two clicks opened and
+    closed its menu: on both, Tab then showed no focused control.
+  - Evening chosen with the keyboard, then Rename collection… with Up, Up,
+    Enter, then Escape: with the fix, the trigger showed its focus ring and
+    Tab moved to Filters. Delete collection… clicked, then Escape: on both,
+    Tab showed no focused control.
+
 ## Issue #7 local projects
 
 - Offline Rust tests cover image and video drafts, all four folder import
