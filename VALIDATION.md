@@ -467,6 +467,15 @@ settings.
   the grid then focused the first property row in view, Tab walked the rows,
   and Escape returned to the grid.
 
+### Selecting another wallpaper (#30)
+
+- A GPUI test at 1080×480 with two wallpapers whose long descriptions make
+  the inspector scroll wheels the body down, then chooses the shown
+  wallpaper again and reloads the library, with reviews held back so the
+  inspector is drawn empty until they are checked again. Both keep the
+  scroll position. Right and Left then open the other wallpaper at the top.
+  Without the reset, Right left the body 1403 pixels down.
+
 ## Issue #7 local projects
 
 - Offline Rust tests cover image and video drafts, all four folder import
