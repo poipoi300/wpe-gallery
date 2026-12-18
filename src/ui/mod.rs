@@ -23,7 +23,7 @@ use gpui_component::{
     label::Label,
     list::ListItem,
     menu::PopupMenu,
-    resizable::{h_resizable, resizable_panel},
+    resizable::{ResizableState, h_resizable, resizable_panel},
     tag::Tag,
     v_flex, v_virtual_list,
 };
@@ -814,7 +814,18 @@ impl Render for Gallery {
             });
         let view = cx.entity().downgrade();
         let preferred = self.prefs.sidebar_width.clamp(MIN_SIDEBAR, max_sidebar);
-        let split = h_resizable(("library-split", window_width.round() as usize))
+        // Each window width gets a fresh layout, which places the panels
+        // at the saved inspector width instead of scaling them with the
+        // window as the kit does. The split's own id stays fixed, so the
+        // controls inside keep their state and keyboard focus through a
+        // resize.
+        let layout = window.use_keyed_state(
+            ("library-split-layout", window_width.round() as usize),
+            cx,
+            |_, _| ResizableState::default(),
+        );
+        let split = h_resizable("library-split")
+            .with_state(&layout)
             .child(
                 resizable_panel()
                     .size(px((window_width - preferred).max(280.)))

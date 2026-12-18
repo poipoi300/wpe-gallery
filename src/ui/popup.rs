@@ -17,8 +17,8 @@
 use super::focus_scroll::FocusTarget;
 use crate::{Down, Gallery};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Corner, DismissEvent, Div, Entity, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, ParentElement, WeakFocusHandle, Window, div,
+    AnyElement, App, ClickEvent, Context, Corner, DismissEvent, Div, Entity, Focusable,
+    InteractiveElement, IntoElement, ParentElement, Window, div,
 };
 use gpui_component::{
     button::Button,
@@ -81,8 +81,6 @@ pub(crate) struct Popups {
     menus: Vec<(Popup, Entity<PopupMenu>)>,
     /// Opened by keyboard and not drawn yet: its first draw takes focus.
     focus_pending: Option<Popup>,
-    /// The focus of each open popover's kit state, as last drawn.
-    popover_focus: Vec<(Popup, WeakFocusHandle)>,
 }
 
 impl Popups {
@@ -103,11 +101,8 @@ impl Popups {
             // one stays until then: a menu closing as its popover closes
             // still has its DismissEvent to deliver.
             self.menus.retain(|(p, _)| *p != popup);
-        } else {
-            self.popover_focus.retain(|(p, _)| *p != popup);
-            if self.focus_pending == Some(popup) {
-                self.focus_pending = None;
-            }
+        } else if self.focus_pending == Some(popup) {
+            self.focus_pending = None;
         }
     }
 
@@ -133,29 +128,6 @@ impl Popups {
         }
         take
     }
-
-    /// Whether the popover `popup`, drawn with its kit state's `focus`,
-    /// takes focus: after a keyboard open, or when the kit made a new
-    /// state while focus was inside the old one, whose controls go too.
-    /// Kit state is keyed by its place among the elements, and a window
-    /// resize changes it. The old state lives until this frame is drawn.
-    fn popover_drawn(
-        &mut self,
-        popup: Popup,
-        focus: &FocusHandle,
-        window: &Window,
-        cx: &App,
-    ) -> bool {
-        let at = self.popover_focus.iter().position(|(p, _)| *p == popup);
-        let last = at.map(|at| std::mem::replace(&mut self.popover_focus[at].1, focus.downgrade()));
-        if at.is_none() {
-            self.popover_focus.push((popup, focus.downgrade()));
-        }
-        let replaced = last
-            .and_then(|last| last.upgrade())
-            .is_some_and(|last| last != *focus && last.contains_focused(window, cx));
-        self.take_focus(popup) || replaced
-    }
 }
 
 impl Gallery {
@@ -176,13 +148,10 @@ impl Gallery {
             self.controlled(popup, trigger, cx)
                 .anchor(anchor)
                 .content(move |state, window, cx| {
-                    let focus = state.focus_handle(cx);
-                    let take = gallery.update(cx, |this, cx| {
-                        this.popups.popover_drawn(popup, &focus, window, cx)
-                    });
+                    let take = gallery.update(cx, |this, _| this.popups.take_focus(popup));
                     if take.unwrap_or(false) {
                         // A controlled popover opens without focusing itself.
-                        focus.focus(window);
+                        state.focus_handle(cx).focus(window);
                     }
                     content(state, window, cx)
                 });

@@ -3840,10 +3840,9 @@ mod tests {
         );
     }
 
-    /// Issue #33: a popover opened by keyboard keeps focus when a window
-    /// resize makes the kit draw it from a new state, so Escape still
-    /// closes it. So it does with focus on a control inside, which the
-    /// resize replaces too.
+    /// Issues #33 and #35: a popover opened by keyboard keeps focus through
+    /// a window resize, also with focus on a control inside, so Escape
+    /// still closes it and returns focus to its trigger.
     #[gpui::test]
     fn a_popover_keeps_focus_across_a_resize(cx: &mut TestAppContext) {
         use gpui::{px, size};
@@ -3856,16 +3855,68 @@ mod tests {
             for _ in 0..tabs {
                 press(&mut view, "tab");
             }
+            let before = view.update(|window, cx| window.focused(cx));
             view.simulate_resize(size(px(width), px(900.)));
             view.run_until_parked();
             assert!(
                 focus_in(&mut view, "Popover"),
                 "the resize took focus from Filters after {tabs} Tab"
             );
+            assert_eq!(
+                view.update(|window, cx| window.focused(cx)),
+                before,
+                "the resize moved focus within Filters after {tabs} Tab"
+            );
             press(&mut view, "escape");
+            assert_eq!(
+                focused_outside_popups(&mut view).as_deref(),
+                Some("header/filters"),
+                "Escape after the resize did not close Filters onto its trigger after {tabs} Tab"
+            );
+        }
+    }
+
+    /// Issue #35: a focused header or inspector control keeps keyboard
+    /// focus when the window resizes.
+    #[gpui::test]
+    fn controls_keep_focus_across_a_resize(cx: &mut TestAppContext) {
+        use gpui::{px, size};
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        for (target, width) in [
+            ("header/filters", 1300.),
+            ("header/refresh", 1180.),
+            ("inspector/favourite", 1320.),
+            ("inspector/apply", 1240.),
+        ] {
+            shift_tab_to(&mut view, &gallery, target);
+            // Each width differs from the last, so every step resizes.
+            view.simulate_resize(size(px(width), px(900.)));
+            view.run_until_parked();
+            assert_eq!(
+                focused_name(&mut view).as_deref(),
+                Some(target),
+                "the resize to {width} took focus from {target}"
+            );
+        }
+    }
+
+    /// Issue #35: a window resize keeps the inspector at its saved width.
+    /// The split lays its panels out afresh for each window width instead
+    /// of scaling them with the window as the kit does.
+    #[gpui::test]
+    fn a_window_resize_keeps_the_inspector_at_its_saved_width(cx: &mut TestAppContext) {
+        use gpui::{px, size};
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let saved = view.update(|_, cx| gallery.read(cx).prefs.sidebar_width);
+        for width in [1600., 1000.] {
+            view.simulate_resize(size(px(width), px(900.)));
+            view.run_until_parked();
+            let drawn = view.update(|_, cx| gallery.read(cx).sidebar_width);
             assert!(
-                !focus_in(&mut view, "Popover"),
-                "Escape did not close Filters"
+                (drawn - saved).abs() < 1.,
+                "the inspector is {drawn} wide at {width}, not its saved {saved}"
             );
         }
     }
