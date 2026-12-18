@@ -596,6 +596,32 @@ settings.
     Tab moved to Filters. Delete collection… clicked, then Escape: on both,
     Tab showed no focused control.
 
+### Held keys after focus moves (#34)
+
+- GPUI tests, on the #29 fixture, send key repeats as the platform does
+  while a key is held:
+  - Filters opened by a click: Escape closes it back to its trigger, and two
+    repeats leave focus there. A new Escape then moves to the grid.
+  - Scope menu opened by a click with the grid focused: Down, Enter chooses
+    All wallpapers and returns focus to the grid, and two Enter repeats don't
+    apply. A new Enter then applies.
+  - A held Right walks the grid, and a held Shift+Tab moves on through the
+    controls.
+  - When their key-up never came, an Escape acts again after another key,
+    and an Enter after the window loses activation.
+  - Enter held on Refresh as focus leaves the gallery: the grid takes focus,
+    and a repeat doesn't apply there. A new Enter then applies. Enter down
+    in a dialog, then focus lost behind it: the next Enter on the grid
+    applies.
+- What makes each test fail:
+  - On main, the Filters and scope menu tests fail: the Escape repeats move
+    focus to the grid, and the Enter repeats apply.
+  - Never stopping a repeat fails those two. Stopping every repeat, or
+    tracking Tab, fails the held-key test. Keeping a press through another
+    key or a deactivation fails the key-up test, and keeping it through its
+    key-up fails the first two. Ending the press whenever focus is lost, or
+    never when focus is lost behind a dialog, fails the focus-loss test.
+
 ## Issue #7 local projects
 
 - Offline Rust tests cover image and video drafts, all four folder import
