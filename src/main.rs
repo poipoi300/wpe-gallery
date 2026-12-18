@@ -126,7 +126,10 @@ struct Gallery {
     search_input: Entity<InputState>,
     _search_subscription: Subscription,
     /// The Enter and Space presses under way; see `Gallery::watch_focus`.
-    click_presses: Vec<ui::ClickPress>,
+    click_presses: Vec<ui::KeyPress>,
+    /// The last named key pressed inside the gallery, while it may still
+    /// repeat; see `Gallery::watch_focus`.
+    held: Option<ui::KeyPress>,
     /// Focus-lost listener and key-down interceptor of `watch_focus`, which
     /// also records key presses in `modality`.
     _focus_watch: [Subscription; 2],
@@ -357,6 +360,7 @@ impl Gallery {
             search_input,
             _search_subscription: search_subscription,
             click_presses: Vec::new(),
+            held: None,
             _focus_watch: Self::watch_focus(window, cx),
             modality: ui::Modality::default(),
             pointer_focus: None,
@@ -391,6 +395,7 @@ impl Gallery {
             this.window_active = window.is_window_active();
             // A key released in another window never sends its key-up here.
             this.click_presses.clear();
+            this.held = None;
             this.sync_preview_animation(cx);
             if this.window_active {
                 this.reload_external_state(cx);
@@ -2523,7 +2528,7 @@ mod tests {
             assert_eq!(gallery.read(cx).query.text, "cyber");
             assert_eq!(gallery.read(cx).visible, vec![1]);
         });
-        vcx.simulate_keystrokes("enter");
+        press(&mut vcx, "enter");
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             assert!(gallery.read(cx).focus.is_focused(window));
@@ -2533,13 +2538,13 @@ mod tests {
         // Focus search again: first Escape clears text, second Escape returns focus to gallery
         vcx.simulate_keystrokes("ctrl-f");
         vcx.run_until_parked();
-        vcx.simulate_keystrokes("escape");
+        press(&mut vcx, "escape");
         vcx.run_until_parked();
         vcx.update(|_, cx| {
             assert!(gallery.read(cx).query.text.is_empty());
             assert_eq!(gallery.read(cx).visible, vec![0, 1]);
         });
-        vcx.simulate_keystrokes("escape");
+        press(&mut vcx, "escape");
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             assert!(gallery.read(cx).focus.is_focused(window));
@@ -2558,7 +2563,8 @@ mod tests {
         });
         vcx.run_until_parked();
         // Type collection name and confirm with Enter
-        vcx.simulate_keystrokes("C a l m enter");
+        vcx.simulate_keystrokes("C a l m");
+        press(&mut vcx, "enter");
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             let g = gallery.read(cx);
@@ -2581,7 +2587,7 @@ mod tests {
             });
         });
         vcx.run_until_parked();
-        vcx.simulate_keystrokes("escape");
+        press(&mut vcx, "escape");
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             assert!(
@@ -2808,7 +2814,7 @@ mod tests {
             })
             .expect("the Speed row takes focus")
             .1;
-        view.simulate_keystrokes("escape");
+        press(&mut view, "escape");
         view.run_until_parked();
         let before = view.debug_bounds("audio-playback-link").unwrap().top();
         view.simulate_click(
@@ -2828,7 +2834,7 @@ mod tests {
             let area = view.debug_bounds("inspector-body").unwrap();
             row.top() >= area.top() && row.bottom() <= area.bottom()
         };
-        view.simulate_keystrokes("f6");
+        press(&mut view, "f6");
         view.run_until_parked();
         assert!(shown(&mut view));
         view.simulate_event(gpui::ScrollWheelEvent {
@@ -2838,7 +2844,7 @@ mod tests {
         });
         view.run_until_parked();
         assert!(!shown(&mut view));
-        view.simulate_keystrokes("f6");
+        press(&mut view, "f6");
         view.run_until_parked();
         assert!(shown(&mut view), "F6 left the focused row out of view");
     }
@@ -3697,6 +3703,199 @@ mod tests {
         );
     }
 
+    /// Sends a key repeat of `key` as X11 does while it is held: a key-down
+    /// without a key-up before it, not marked held.
+    fn repeat(view: &mut VisualTestContext, key: &str) {
+        view.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            is_held: false,
+        });
+        view.run_until_parked();
+    }
+
+    /// Issue #34: Escape held while it closes the Filters popover repeats on
+    /// its trigger, where Escape runs `FocusGrid`. The repeats belong to the
+    /// press that closed the popover and must not move focus on to the grid.
+    #[gpui::test]
+    fn held_escape_stays_on_the_trigger_after_a_popover_closes(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let trigger = "header/filters";
+        let bounds = shift_tab_to(&mut view, &gallery, trigger);
+
+        view.simulate_click(bounds.center(), Modifiers::default());
+        assert_eq!(
+            focused_outside_popups(&mut view),
+            None,
+            "Filters did not open"
+        );
+        view.simulate_keystrokes("escape");
+        assert_eq!(focused_outside_popups(&mut view).as_deref(), Some(trigger));
+        repeat(&mut view, "escape");
+        repeat(&mut view, "escape");
+        assert_eq!(
+            focused_outside_popups(&mut view).as_deref(),
+            Some(trigger),
+            "a held Escape moved focus on to the grid"
+        );
+        press_up(&mut view, "escape");
+
+        // A fresh press still runs Escape on the trigger.
+        press(&mut view, "escape");
+        assert!(
+            grid_focused(&mut view, &gallery),
+            "a new Escape on the trigger left focus off the grid"
+        );
+    }
+
+    /// Issue #34: Enter held while it chooses a scope menu item opened from
+    /// the grid repeats on the grid, where Enter applies. The repeats belong
+    /// to the press that chose the item and must not apply.
+    #[gpui::test]
+    fn held_enter_does_not_apply_after_a_menu_choice(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let trigger = "header/scope-menu";
+        let bounds = shift_tab_to(&mut view, &gallery, trigger);
+
+        // Clicked with the grid focused, the menu's opener is the grid.
+        view.update(|window, cx| gallery.read(cx).focus.focus(window));
+        view.run_until_parked();
+        view.simulate_click(bounds.center(), Modifiers::default());
+        assert_eq!(
+            focused_outside_popups(&mut view),
+            None,
+            "the menu did not open"
+        );
+        // All, which keeps the selected wallpaper in view for Apply.
+        view.simulate_keystrokes("down enter");
+        assert_eq!(scope(&mut view, &gallery), browse::Scope::All);
+        assert!(
+            grid_focused(&mut view, &gallery),
+            "the menu did not return focus to the grid that opened it"
+        );
+        assert!(!took_apply(&mut view, &gallery), "the choice applied");
+        repeat(&mut view, "enter");
+        repeat(&mut view, "enter");
+        press_up(&mut view, "enter");
+        assert!(!took_apply(&mut view, &gallery), "a held Enter applied");
+
+        // A fresh Enter on the grid still applies.
+        press(&mut view, "enter");
+        assert!(took_apply(&mut view, &gallery), "a new Enter did not apply");
+    }
+
+    /// Issue #34: repeats whose focus hasn't moved still act. A held Right
+    /// walks the grid; a held Shift+Tab moves on through the controls.
+    #[gpui::test]
+    fn held_keys_repeat_while_focus_stays(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let more = vec![wallpaper("1002"), wallpaper("1003")];
+        let (mut view, gallery) = inspector_fixture_with(cx, tmp.path(), more);
+        let selected = |view: &mut VisualTestContext| {
+            view.update(|_, cx| {
+                let gallery = gallery.read(cx);
+                gallery.items[gallery.selected].id.clone()
+            })
+        };
+        view.update(|window, cx| gallery.read(cx).focus.focus(window));
+        view.simulate_keystrokes("right");
+        repeat(&mut view, "right");
+        press_up(&mut view, "right");
+        assert_eq!(selected(&mut view), "1003", "a held Right stopped");
+
+        view.simulate_keystrokes("shift-tab");
+        let first = focused_name(&mut view);
+        assert!(first.is_some(), "Shift+Tab left the grid for nothing");
+        repeat(&mut view, "shift-tab");
+        assert_ne!(focused_name(&mut view), first, "a held Shift+Tab stopped");
+        press_up(&mut view, "shift-tab");
+    }
+
+    /// Issue #34: a press ends with the next key pressed, and when the window
+    /// loses activation, even if its key-up never came. Its key then acts
+    /// again wherever focus went.
+    #[gpui::test]
+    fn presses_without_a_key_up_end_with_another_key_or_deactivation(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+
+        // Escape down on a control, never up, then Shift+Tab to another.
+        shift_tab_to(&mut view, &gallery, "header/sort-direction");
+        view.simulate_keystrokes("escape");
+        assert!(grid_focused(&mut view, &gallery));
+        shift_tab_to(&mut view, &gallery, "header/refresh");
+        view.simulate_keystrokes("escape");
+        assert!(
+            grid_focused(&mut view, &gallery),
+            "Escape after another key did nothing"
+        );
+
+        // Enter down on Refresh, never up, then the window loses activation
+        // and focus moves to the grid without a key.
+        shift_tab_to(&mut view, &gallery, "header/refresh");
+        view.simulate_keystrokes("enter");
+        view.deactivate_window();
+        view.update(|window, cx| {
+            window.activate_window();
+            gallery.read(cx).focus.focus(window);
+        });
+        view.run_until_parked();
+        assert!(!took_apply(&mut view, &gallery));
+        view.simulate_keystrokes("enter");
+        assert!(
+            took_apply(&mut view, &gallery),
+            "Enter after a deactivation did not apply"
+        );
+        press_up(&mut view, "enter");
+    }
+
+    /// Issue #34: when the focused control goes away, the grid takes focus
+    /// and a held key's repeats stop there; its key-up still ends the press.
+    /// Behind a dialog, focus stays on nothing and the press ends at once.
+    #[gpui::test]
+    fn held_keys_stop_after_focus_loss_unless_behind_a_dialog(cx: &mut TestAppContext) {
+        use gpui_component::WindowExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+
+        // Enter held on Refresh as focus leaves the gallery for the grid.
+        shift_tab_to(&mut view, &gallery, "header/refresh");
+        view.simulate_keystrokes("enter");
+        view.update(|window, _| window.blur());
+        view.run_until_parked();
+        assert!(grid_focused(&mut view, &gallery));
+        repeat(&mut view, "enter");
+        assert!(
+            !took_apply(&mut view, &gallery),
+            "a held Enter applied on the grid after focus loss"
+        );
+        press_up(&mut view, "enter");
+        press(&mut view, "enter");
+        assert!(took_apply(&mut view, &gallery), "a new Enter did not apply");
+
+        // Enter down in a dialog, never up, then focus is lost behind it.
+        view.update(|window, cx| window.open_dialog(cx, |dialog, _, _| dialog.title("Blur")));
+        view.run_until_parked();
+        view.simulate_keystrokes("enter");
+        view.update(|window, _| window.blur());
+        view.run_until_parked();
+        view.update(|window, cx| {
+            window.close_dialog(cx);
+            gallery.read(cx).focus.focus(window);
+        });
+        view.run_until_parked();
+        assert!(!took_apply(&mut view, &gallery));
+        view.simulate_keystrokes("enter");
+        assert!(
+            took_apply(&mut view, &gallery),
+            "Enter after focus loss behind a dialog did not apply"
+        );
+        press_up(&mut view, "enter");
+    }
+
     #[gpui::test]
     fn inspector_explains_confirmed_renderer_gaps(cx: &mut TestAppContext) {
         use renderer::capabilities::RendererGaps;
@@ -3858,7 +4057,7 @@ mod tests {
                     .any(|context| context.contains("PlaybackAudioProcessing"))
             );
         });
-        view.simulate_keystrokes("escape");
+        press(&mut view, "escape");
         view.update(|window, cx| {
             assert!(!window.has_active_dialog(cx));
             assert_eq!(window.focused(cx), previous_focus);
@@ -3866,7 +4065,7 @@ mod tests {
         let link = view.debug_bounds("audio-playback-link").unwrap();
         view.simulate_click(link.center(), Modifiers::default());
         view.update(|window, cx| assert!(window.has_active_dialog(cx)));
-        view.simulate_keystrokes("escape");
+        press(&mut view, "escape");
 
         std::fs::write(tmp.path().join("playback.json"), "{").unwrap();
         view.simulate_click(link.center(), Modifiers::default());
@@ -3876,7 +4075,7 @@ mod tests {
             view.simulate_keystrokes("tab");
             view.update(|window, cx| assert!(alert_focus.contains_focused(window, cx)));
         }
-        view.simulate_keystrokes("escape");
+        press(&mut view, "escape");
         view.update(|window, cx| {
             assert!(!window.has_active_dialog(cx));
             assert_eq!(window.focused(cx), previous_focus);
@@ -3996,7 +4195,7 @@ mod tests {
             view.simulate_keystrokes("tab");
             view.update(|window, cx| assert!(live.contains_focused(window, cx)));
         }
-        view.simulate_keystrokes("escape");
+        press(&mut view, "escape");
         cx.run_until_parked();
         view.update(|window, cx| {
             assert!(window.has_active_dialog(cx), "Escape closed both dialogs");
@@ -4005,7 +4204,7 @@ mod tests {
                 "focus did not return to the button"
             );
         });
-        view.simulate_keystrokes("escape");
+        press(&mut view, "escape");
         view.update(|window, cx| assert!(!window.has_active_dialog(cx)));
     }
 

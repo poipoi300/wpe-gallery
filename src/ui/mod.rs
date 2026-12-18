@@ -393,18 +393,31 @@ impl Gallery {
     ///
     /// gpui clicks the focused element on the key-up of Enter or Space. This
     /// records which element had focus at the first key-down of each press,
-    /// so the key-up clicks only that one ([`Gallery::drop_moved_click_key`]).
+    /// so the key-up clicks only that one ([`Gallery::end_key_press`]).
     /// A dialog that Enter closes on key-down hands focus back to the button
     /// that opened it, and the key-up would otherwise open the dialog again.
     /// Key repeats while the key is held belong to the same press, and Enter
     /// and Space are tracked apart. A press counts whatever modifiers it
     /// began with: gpui clicks on any release without them.
     ///
+    /// A key held long enough to repeat sends more key-downs, of the last
+    /// key pressed only, without key-ups between them; X11 marks none of
+    /// them held. A repeat does nothing once focus has moved since its
+    /// press began: Escape that closes a popover would otherwise go on to
+    /// run the trigger's Escape, and Enter that chooses a menu item would
+    /// apply on the grid it returns to. Each key-down of another key
+    /// replaces the press this tracks, so a press whose key-up never came
+    /// can only make the next press of the same key count as a repeat. Only
+    /// named keys are tracked ([`is_tracked_key`]).
+    ///
     /// A key-up travels only along the focus path, so it reaches the gallery
     /// only while focus is inside it. A press that begins with focus
     /// elsewhere (on nothing, or on a control no longer drawn) is not
-    /// recorded, and losing focus ends every press under way: their key-ups
-    /// would never come, and the next press of that key would be dropped.
+    /// recorded. Losing focus ends every Enter and Space press under way,
+    /// since the next press of that key would otherwise be dropped. When the
+    /// grid then takes focus, key-ups reach the gallery again, so the held
+    /// key keeps its press and its repeats stop there; behind a dialog or
+    /// sheet focus stays on nothing, and the held key's press ends too.
     ///
     /// Every key-down in the window also makes the keyboard the last input
     /// ([`Modality`]).
@@ -413,6 +426,8 @@ impl Gallery {
             this.click_presses.clear();
             if !window.has_active_dialog(cx) && !window.has_active_sheet(cx) {
                 this.focus.focus(window);
+            } else {
+                this.held = None;
             }
         });
         let gallery = cx.entity().downgrade();
@@ -423,31 +438,40 @@ impl Gallery {
                 return;
             }
             let focus = window.focused(cx);
-            _ = gallery.update(cx, |this, cx| {
+            let moved = gallery.update(cx, |this, cx| {
                 this.modality = Modality::Keyboard;
+                if let Some(held) = this.held.as_ref().filter(|held| held.key == key.key) {
+                    return held.focus.as_ref().and_then(WeakFocusHandle::upgrade) != focus;
+                }
+                let inside = this.focus.contains_focused(window, cx);
+                let press = || KeyPress {
+                    key: key.key.clone(),
+                    focus: focus.as_ref().map(FocusHandle::downgrade),
+                };
+                this.held = (inside && is_tracked_key(&key.key)).then(press);
                 if is_click_key_name(&key.key)
-                    && this.focus.contains_focused(window, cx)
+                    && inside
                     && !this.click_presses.iter().any(|press| press.key == key.key)
                 {
-                    this.click_presses.push(ClickPress {
-                        key: key.key.clone(),
-                        focus: focus.map(|handle| handle.downgrade()),
-                    });
+                    this.click_presses.push(press());
                 }
+                false
             });
+            if moved.unwrap_or(false) {
+                cx.stop_propagation();
+            }
         });
         [lost, keys]
     }
 
-    /// Stops the key-up click of an Enter or Space whose press began on
-    /// another element; see [`Gallery::watch_focus`].
-    fn drop_moved_click_key(
-        &mut self,
-        event: &KeyUpEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Ends the press of a released key, and stops the key-up click of an
+    /// Enter or Space whose press began on another element; see
+    /// [`Gallery::watch_focus`].
+    fn end_key_press(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        if self.held.as_ref().is_some_and(|held| held.key == key.key) {
+            self.held = None;
+        }
         // Any release ends the press, even one with a modifier now held,
         // which clicks nothing.
         let press = self
@@ -603,9 +627,8 @@ pub(crate) enum Modality {
     Pointer,
 }
 
-/// An Enter or Space press: its key and the element focused when it went
-/// down.
-pub(crate) struct ClickPress {
+/// A key press: its key and the element focused when it went down.
+pub(crate) struct KeyPress {
     key: String,
     focus: Option<WeakFocusHandle>,
 }
@@ -615,9 +638,20 @@ fn is_click_key(keystroke: &Keystroke) -> bool {
     is_click_key_name(&keystroke.key) && !keystroke.modifiers.modified()
 }
 
-/// Enter or Space, the keys whose presses `watch_focus` records.
+/// Enter or Space, the keys whose presses `watch_focus` records until
+/// their key-up.
 fn is_click_key_name(key: &str) -> bool {
     matches!(key, "enter" | "space")
+}
+
+/// The keys whose repeats `watch_focus` stops once focus moves: named keys,
+/// like Enter, Escape, the arrows and F6, but not Tab, held to move on
+/// through the controls. A one-character key can change its name while it
+/// is down (Shift turns "1" into "!"), or never send a key-up (a key-down
+/// made from an input method's text), so its key-up could miss its press;
+/// those keys type text or run shortcuts that don't move focus.
+fn is_tracked_key(key: &str) -> bool {
+    key.chars().nth(1).is_some() && key != "tab"
 }
 
 impl Render for Gallery {
@@ -792,7 +826,7 @@ impl Render for Gallery {
             .relative()
             .track_focus(&self.focus)
             .key_context("Gallery")
-            .capture_key_up(cx.listener(Self::drop_moved_click_key))
+            .capture_key_up(cx.listener(Self::end_key_press))
             .child(self.pointer_watch(cx))
             .size_full()
             .bg(rgb(0x161717))
