@@ -144,6 +144,9 @@ struct Gallery {
     renderer_gaps_task: Option<Task<()>>,
     /// Keeps the focused inspector control in view.
     inspector_scroll: ui::focus_scroll::FocusScroll,
+    /// Workshop ID of the wallpaper the inspector last showed, so another
+    /// one opens at the top.
+    inspector_shown_id: Option<String>,
     #[cfg(test)]
     renders: usize,
 }
@@ -361,6 +364,7 @@ impl Gallery {
             renderer_probe_task: None,
             renderer_gaps_task: None,
             inspector_scroll: ui::focus_scroll::FocusScroll::new("inspector-body"),
+            inspector_shown_id: None,
             #[cfg(test)]
             renders: 0,
         };
@@ -2741,6 +2745,85 @@ mod tests {
         assert!(member(&mut view), "a click did not add the item");
         let grid = view.update(|window, cx| gallery.read(cx).focus.is_focused(window));
         assert!(grid, "a click left focus off the grid");
+    }
+
+    /// Issue #30: another wallpaper opens the inspector at the top, while the
+    /// same wallpaper, reselected or reloaded, keeps its scroll position.
+    #[gpui::test]
+    fn inspector_scrolls_to_top_for_another_wallpaper(cx: &mut TestAppContext) {
+        use gpui::{px, size};
+        let tmp = tempfile::tempdir().unwrap();
+        // Reviews arrive only from the test, so a reload leaves the
+        // inspector empty until they do.
+        let env = GalleryEnv {
+            verifier: Arc::new(|_, _| {}),
+            ..test_env(tmp.path())
+        };
+        let long_wallpaper = |id: &str| library::Wallpaper {
+            description: "A long description. ".repeat(60),
+            ..wallpaper(id)
+        };
+        let items = || vec![long_wallpaper("1001"), long_wallpaper("1002")];
+        let (window, gallery) = open_gallery(cx, items(), Vec::new(), Some(0), env.clone());
+        mark_all_safe(cx, window, &gallery, 2);
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.simulate_resize(size(px(1080.), px(480.)));
+        view.run_until_parked();
+        let offset = |view: &mut VisualTestContext| {
+            view.update(|_, cx| gallery.read(cx).inspector_scroll.offset())
+        };
+        let scroll_down = |view: &mut VisualTestContext| {
+            let area = view.debug_bounds("inspector-body").unwrap();
+            view.simulate_event(gpui::ScrollWheelEvent {
+                position: area.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-5000.))),
+                ..Default::default()
+            });
+            view.run_until_parked();
+            let scrolled = offset(view);
+            assert!(
+                scrolled < px(0.),
+                "the inspector didn't scroll: {scrolled:?}"
+            );
+            scrolled
+        };
+
+        // Choosing the shown wallpaper again keeps the position.
+        let scrolled = scroll_down(&mut view);
+        view.update(|_, cx| gallery.update(cx, |g, cx| g.choose(0, cx)));
+        view.run_until_parked();
+        assert_eq!(offset(&mut view), scrolled);
+
+        // So does a library reload, though the inspector is empty until the
+        // reloaded wallpaper's review is checked again.
+        let write_seq = gallery.read_with(&view, |g, _| g.collections_write_seq);
+        let on_disk = collections::read(&env.collections_path);
+        let renders = gallery.read_with(&view, |g, _| g.renders);
+        view.update(|_, cx| {
+            gallery.update(cx, |g, cx| {
+                g.replace_items(items(), Vec::new(), on_disk, write_seq, cx);
+            });
+        });
+        view.run_until_parked();
+        gallery.read_with(&view, |g, _| {
+            assert_eq!(g.selected_visible(), None);
+            assert!(g.renders > renders, "the empty inspector was never drawn");
+        });
+        mark_all_safe(&mut view, window, &gallery, 2);
+        view.run_until_parked();
+        gallery.read_with(&view, |g, _| assert_eq!(g.selected_visible(), Some(0)));
+        assert_eq!(offset(&mut view), scrolled);
+
+        // The arrow keys open the other wallpaper at the top, both ways.
+        view.simulate_keystrokes("right");
+        view.run_until_parked();
+        gallery.read_with(&view, |g, _| assert_eq!(g.selected, 1));
+        assert_eq!(offset(&mut view), px(0.));
+        scroll_down(&mut view);
+        view.simulate_keystrokes("left");
+        view.run_until_parked();
+        gallery.read_with(&view, |g, _| assert_eq!(g.selected, 0));
+        assert_eq!(offset(&mut view), px(0.));
     }
 
     #[gpui::test]

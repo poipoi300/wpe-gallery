@@ -113,6 +113,11 @@ impl FocusScroll {
         self.followed.take();
     }
 
+    /// Scrolls back to the top.
+    pub(crate) fn scroll_to_top(&self) {
+        self.handle.set_offset(point(px(0.), px(0.)));
+    }
+
     /// Scrolls the focused target into view once per focus change. Call it
     /// while rendering the area.
     pub(crate) fn follow(&self, window: &mut Window, cx: &mut App) {
@@ -177,6 +182,14 @@ impl FocusScroll {
         if y != offset.y {
             self.handle.set_offset(point(offset.x, y));
         }
+    }
+}
+
+#[cfg(test)]
+impl FocusScroll {
+    /// How far the area is scrolled down, as a negative offset.
+    pub(crate) fn offset(&self) -> Pixels {
+        self.handle.offset().y
     }
 }
 

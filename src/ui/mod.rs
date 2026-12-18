@@ -389,6 +389,15 @@ impl Render for Gallery {
         if self.frame > 0 {
             self.inspector_scroll.follow(window, cx);
         }
+        // Runs after `follow`, which still measures the previous wallpaper's
+        // frame, so another wallpaper always opens at the top. An empty
+        // inspector, as while a reload is reviewed, keeps the last ID.
+        if let Some(index) = self.selected_visible()
+            && self.inspector_shown_id.as_deref() != Some(self.items[index].id.as_str())
+        {
+            self.inspector_shown_id = Some(self.items[index].id.clone());
+            self.inspector_scroll.scroll_to_top();
+        }
         self.frame += 1;
         self.cancel_offscreen_thumbnails();
         let viewport = window.viewport_size();
