@@ -640,9 +640,13 @@ impl Gallery {
                             } else {
                                 "Add to favourites (Ctrl+D)"
                             })
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            // Space or Enter keeps focus here; a mouse
+                            // click returns keyboard focus to the grid.
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 this.toggle_favourite_id(&fav_id, cx);
-                                this.focus.focus(window);
+                                if !event.is_keyboard() {
+                                    this.focus.focus(window);
+                                }
                             })),
                     ),
             );
@@ -712,7 +716,6 @@ impl Gallery {
                             row.child(
                                 div().focus_target("inspector/playback").child(
                                 div()
-                                    .key_context("InspectorPlayback")
                                     .debug_selector(|| "audio-playback-link".into())
                                     .child(
                                         Button::new("audio-playback-settings")
@@ -956,48 +959,50 @@ impl Gallery {
                 footer.child(self.stop_control(cx))
             })
             .child(
-                Button::new("apply")
-                    .primary()
-                    .large()
-                    .w_full()
-                    .when(
-                        !self.manual_change_busy()
-                            && self.selected_output().is_some()
-                            && (self.display_mode().is_none() || self.outputs.len() >= 2),
-                        |button| button.icon(IconName::Check),
-                    )
-                    .label(if self.manual_change_busy() {
-                        "Applying…".to_owned()
-                    } else if self.display_mode().is_some() && self.outputs.len() < 2 {
-                        "Connect another display".to_owned()
-                    } else {
-                        self.display_mode().map_or_else(
-                            || {
-                                self.selected_output().map_or_else(
-                                    || "Apply wallpaper".into(),
-                                    |o| format!("Apply to {}", o.label()),
-                                )
-                            },
-                            |mode| {
-                                format!(
-                                    "{} on {} displays",
-                                    match mode {
-                                        GroupMode::Clone => "Clone",
-                                        GroupMode::Span => "Span",
-                                    },
-                                    self.outputs.len()
-                                )
-                            },
+                div().w_full().focus_target("inspector/apply").child(
+                    Button::new("apply")
+                        .primary()
+                        .large()
+                        .w_full()
+                        .when(
+                            !self.manual_change_busy()
+                                && self.selected_output().is_some()
+                                && (self.display_mode().is_none() || self.outputs.len() >= 2),
+                            |button| button.icon(IconName::Check),
                         )
-                    })
-                    .disabled(
-                        self.manual_change_busy()
-                            || !applicable
-                            || self.selected_output().is_none()
-                            || (self.display_mode().is_some() && self.outputs.len() < 2)
-                            || self.properties_invalid(item),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
+                        .label(if self.manual_change_busy() {
+                            "Applying…".to_owned()
+                        } else if self.display_mode().is_some() && self.outputs.len() < 2 {
+                            "Connect another display".to_owned()
+                        } else {
+                            self.display_mode().map_or_else(
+                                || {
+                                    self.selected_output().map_or_else(
+                                        || "Apply wallpaper".into(),
+                                        |o| format!("Apply to {}", o.label()),
+                                    )
+                                },
+                                |mode| {
+                                    format!(
+                                        "{} on {} displays",
+                                        match mode {
+                                            GroupMode::Clone => "Clone",
+                                            GroupMode::Span => "Span",
+                                        },
+                                        self.outputs.len()
+                                    )
+                                },
+                            )
+                        })
+                        .disabled(
+                            self.manual_change_busy()
+                                || !applicable
+                                || self.selected_output().is_none()
+                                || (self.display_mode().is_some() && self.outputs.len() < 2)
+                                || self.properties_invalid(item),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
+                ),
             );
         pane.child(tools).child(body).child(footer)
     }

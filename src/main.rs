@@ -1349,6 +1349,7 @@ fn bind_gallery_keys(cx: &mut App) {
     let gallery_context =
         "Gallery && !Input && !Dialog && !Popover && !PopupMenu && !WallpaperProperties";
     let gallery_keys = Some(gallery_context);
+    let grid_keys = format!("{gallery_context} && !{}", ui::PANE);
     cx.bind_keys([
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new(
@@ -1383,18 +1384,14 @@ fn bind_gallery_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-j", OpenLocalProjects, gallery_keys),
         KeyBinding::new("ctrl-shift-n", NextPlaylistWallpaper, gallery_keys),
         KeyBinding::new("ctrl-shift-o", RestoreShortcutProfile, gallery_keys),
-        KeyBinding::new(
-            "enter",
-            Apply,
-            Some(&format!(
-                "{gallery_context} && !InspectorPlayback && !WorkshopLink"
-            )),
-        ),
+        // Enter and Tab belong to a focused control: they run grid shortcuts
+        // only while the grid itself has focus.
+        KeyBinding::new("enter", Apply, Some(&grid_keys)),
         KeyBinding::new("right", Next, gallery_keys),
         KeyBinding::new("left", Previous, gallery_keys),
         KeyBinding::new("up", Up, gallery_keys),
         KeyBinding::new("down", Down, gallery_keys),
-        KeyBinding::new("tab", NextOutput, gallery_keys),
+        KeyBinding::new("tab", NextOutput, Some(&grid_keys)),
     ]);
 }
 fn main() -> anyhow::Result<()> {
@@ -1712,6 +1709,16 @@ mod tests {
         gallery: &Entity<Gallery>,
         count: usize,
     ) {
+        mark_all(cx, window, gallery, count, safe());
+    }
+
+    fn mark_all(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        gallery: &Entity<Gallery>,
+        count: usize,
+        status: safety::Status,
+    ) {
         let (sender, receiver) = futures::channel::mpsc::unbounded();
         window
             .update(cx, |_, _, cx| {
@@ -1719,10 +1726,111 @@ mod tests {
             })
             .unwrap();
         for i in 0..count {
-            sender.unbounded_send(Update::Item(i, safe())).unwrap();
+            sender
+                .unbounded_send(Update::Item(i, status.clone()))
+                .unwrap();
         }
         sender.unbounded_send(Update::Complete).unwrap();
         cx.run_until_parked();
+    }
+
+    /// Presses `key` and releases it: gpui clicks a focused control on
+    /// key-up, which keystrokes alone omit.
+    fn press(view: &mut VisualTestContext, key: &str) {
+        view.simulate_keystrokes(key);
+        view.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+        view.run_until_parked();
+    }
+
+    /// The focus target holding keyboard focus in the last frame.
+    fn focused_name(view: &mut VisualTestContext) -> Option<String> {
+        view.update(|window, _| ui::focus_scroll::focused_target(window))
+            .map(|(name, _)| name.to_string())
+    }
+
+    /// Focuses the grid, then presses Shift+Tab until the focus target
+    /// `name` holds focus. Returns its bounds.
+    fn shift_tab_to(
+        view: &mut VisualTestContext,
+        gallery: &Entity<Gallery>,
+        name: &str,
+    ) -> gpui::Bounds<gpui::Pixels> {
+        view.update(|window, cx| gallery.read(cx).focus.focus(window));
+        (0..60)
+            .find_map(|_| {
+                view.simulate_keystrokes("shift-tab");
+                view.run_until_parked();
+                view.update(|window, _| ui::focus_scroll::focused_target(window))
+                    .filter(|(reached, _)| reached == name)
+            })
+            .unwrap_or_else(|| panic!("{name} never took focus"))
+            .1
+    }
+
+    fn output_fixture(name: &str) -> super::backend::Output {
+        super::backend::Output {
+            name: name.into(),
+            identity: None,
+            make: "Fixture".into(),
+            model: name.into(),
+            serial: String::new(),
+            width: 1920,
+            height: 1080,
+            lifetime: None,
+        }
+    }
+
+    /// A gallery for issue #29 with every inspector control drawn: one safe,
+    /// reviewed (for Review details), audio-reactive (for Wallpaper
+    /// playback) wallpaper, two collections and two displays (so Tab on the
+    /// grid has a display to move to). Apply only queues behind a fake
+    /// automatic Apply, so `pending_manual` records each Apply without
+    /// reaching the backend.
+    fn inspector_fixture(
+        cx: &mut TestAppContext,
+        dir: &std::path::Path,
+    ) -> (VisualTestContext, Entity<Gallery>) {
+        use gpui::{px, size};
+        let mut item = wallpaper("1001");
+        item.audio_reactive = true;
+        let (window, gallery) = open_gallery(cx, vec![item], Vec::new(), Some(0), test_env(dir));
+        let reviewed = safety::Status {
+            review: Some(safety::Review {
+                verdict: safety::Verdict::Safe,
+                reviewed: "2026-12-01".into(),
+                reviewer: "Fixture".into(),
+                notes: String::new(),
+                content_hash: "0".repeat(64),
+            }),
+            ..safe()
+        };
+        mark_all(cx, window, &gallery, 1, reviewed);
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| {
+                    for name in ["Evening", "Morning"] {
+                        g.create_collection(name, None, cx).unwrap();
+                    }
+                    g.outputs = vec![output_fixture("DP-1"), output_fixture("DP-2")];
+                    g.output = Some(g.outputs[0].key());
+                    g.automation.in_flight = true;
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let view = VisualTestContext::from_window(window.into(), cx);
+        // Tall enough that the inspector body shows the favourite and the
+        // collections together.
+        view.simulate_resize(size(px(1280.), px(900.)));
+        view.run_until_parked();
+        (view, gallery)
+    }
+
+    /// Takes the Apply the fixture queued, if any.
+    fn took_apply(view: &mut VisualTestContext, gallery: &Entity<Gallery>) -> bool {
+        view.update(|_, cx| gallery.update(cx, |g, _| g.automation.pending_manual.take().is_some()))
     }
 
     #[gpui::test]
@@ -2693,53 +2801,29 @@ mod tests {
         cx.run_until_parked();
         let mut view = VisualTestContext::from_window(window.into(), cx);
         let evening = "inspector/collection-Evening";
-        let focused = |view: &mut VisualTestContext| {
-            view.update(|window, _| ui::focus_scroll::focused_target(window))
-        };
-        let focused_name =
-            |view: &mut VisualTestContext| focused(view).map(|(name, _)| name.to_string());
         let member = |view: &mut VisualTestContext| {
             view.update(|_, cx| {
                 gallery.read(cx).collections.collections["Evening"].contains("1001")
             })
         };
-        let shift_tab_to = |view: &mut VisualTestContext, name: &str| {
-            (0..60)
-                .find_map(|_| {
-                    view.simulate_keystrokes("shift-tab");
-                    view.run_until_parked();
-                    focused(view).filter(|(reached, _)| reached == name)
-                })
-                .unwrap_or_else(|| panic!("{name} never took focus"))
-                .1
-        };
         let morning = "inspector/collection-Morning";
-        let morning_bounds = shift_tab_to(&mut view, morning);
-        let evening_bounds = shift_tab_to(&mut view, evening);
-        // gpui fires a keyboard click on key-up, which keystrokes alone omit.
-        let space = |view: &mut VisualTestContext| {
-            view.simulate_keystrokes("space");
-            view.simulate_event(gpui::KeyUpEvent {
-                keystroke: gpui::Keystroke::parse("space").unwrap(),
-            });
-            view.run_until_parked();
-        };
+        let morning_bounds = shift_tab_to(&mut view, &gallery, morning);
+        let evening_bounds = shift_tab_to(&mut view, &gallery, evening);
 
-        space(&mut view);
+        press(&mut view, "space");
         assert!(member(&mut view), "Space did not add the item");
         assert_eq!(focused_name(&mut view).as_deref(), Some(evening));
-        space(&mut view);
+        press(&mut view, "space");
         assert!(!member(&mut view), "a second Space did not remove the item");
         assert_eq!(focused_name(&mut view).as_deref(), Some(evening));
 
         // A mouse click on Evening while Morning has keyboard focus toggles
         // Evening and returns keyboard focus to the grid. Backward from the
-        // grid, Morning comes before Evening.
-        view.simulate_keystrokes("escape");
-        view.run_until_parked();
-        // Unmoved bounds mean the inspector has not scrolled since Evening's
-        // were taken, so the click lands on Evening.
-        assert_eq!(shift_tab_to(&mut view, morning), morning_bounds);
+        // grid, Morning comes before Evening. Morning's unmoved bounds mean
+        // the inspector is back where it was before focus reached Evening,
+        // which sits next to Morning and so did not scroll it; the click lands
+        // on Evening.
+        assert_eq!(shift_tab_to(&mut view, &gallery, morning), morning_bounds);
         view.simulate_click(evening_bounds.center(), gpui::Modifiers::default());
         view.run_until_parked();
         assert!(member(&mut view), "a click did not add the item");
@@ -2824,6 +2908,188 @@ mod tests {
         view.run_until_parked();
         gallery.read_with(&view, |g, _| assert_eq!(g.selected, 0));
         assert_eq!(offset(&mut view), px(0.));
+    }
+
+    /// Issue #29: with any control focused, Enter and Tab belong to the
+    /// control. Tab walks every keyboard-reachable control, inspector and
+    /// header alike, without changing the display, and at each control
+    /// neither Enter nor Tab is bound to a grid shortcut.
+    #[gpui::test]
+    fn grid_enter_and_tab_stay_off_focused_controls(cx: &mut TestAppContext) {
+        use super::{Apply, NextOutput};
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let output =
+            |view: &mut VisualTestContext| view.update(|_, cx| gallery.read(cx).output.clone());
+        let first = output(&mut view);
+        // Grid shortcuts still work with the grid focused.
+        press(&mut view, "enter");
+        assert!(
+            took_apply(&mut view, &gallery),
+            "Enter on the grid did not apply"
+        );
+        press(&mut view, "tab");
+        assert_ne!(
+            output(&mut view),
+            first,
+            "Tab on the grid did not change display"
+        );
+        let second = output(&mut view);
+
+        view.simulate_keystrokes("shift-tab");
+        view.run_until_parked();
+        // Enter is checked in the keymap: pressing it would click each control,
+        // opening dialogs and URLs on the way.
+        let keymap = view.update(|_, cx| cx.key_bindings());
+        let mut reached = Vec::new();
+        let mut header = false;
+        let mut previous = None;
+        for _ in 0..40 {
+            let (focused, stack, grid) = view.update(|window, cx| {
+                (
+                    window.focused(cx),
+                    window.context_stack(),
+                    gallery.read(cx).focus.is_focused(window),
+                )
+            });
+            assert!(!grid, "Tab returned focus to the grid");
+            assert_ne!(focused, previous, "Tab did not move focus");
+            let bound = |key: &str| {
+                let keymap = keymap.borrow();
+                let keystroke = gpui::Keystroke::parse(key).unwrap();
+                keymap
+                    .bindings_for_input(&[keystroke], &stack)
+                    .0
+                    .iter()
+                    .map(|binding| binding.action().boxed_clone())
+                    .collect::<Vec<_>>()
+            };
+            let name = stack
+                .iter()
+                .rev()
+                .find_map(|context| context.get("focus_target").cloned());
+            assert!(
+                !bound("enter").iter().any(|a| a.as_any().is::<Apply>()),
+                "Enter runs Apply on {name:?} {stack:?}"
+            );
+            assert!(
+                !bound("tab").iter().any(|a| a.as_any().is::<NextOutput>()),
+                "Tab runs NextOutput on {name:?} {stack:?}"
+            );
+            header |= stack.iter().any(|context| context.contains("SearchInput"));
+            if let Some(name) = name.clone()
+                && !reached.contains(&name)
+            {
+                reached.push(name);
+            }
+            previous = focused;
+            view.simulate_keystrokes("tab");
+            view.run_until_parked();
+            assert_eq!(
+                output(&mut view),
+                second,
+                "Tab changed display from {name:?} {stack:?}"
+            );
+        }
+        assert!(!took_apply(&mut view, &gallery), "Tab applied");
+        assert!(header, "Tab never reached the header");
+        let mut expected = vec![
+            "inspector/favourite",
+            "inspector/review",
+            "inspector/workshop-links",
+            "inspector/collection-Evening",
+            "inspector/collection-Morning",
+            "inspector/new-collection",
+        ];
+        if cfg!(target_os = "linux") {
+            expected.push("inspector/playback");
+        }
+        for name in expected {
+            assert!(
+                reached.iter().any(|r| r == name),
+                "Tab skipped {name}: {reached:?}"
+            );
+        }
+    }
+
+    /// Issue #29: Enter and Space click only the focused inspector control and
+    /// leave focus on it; Enter on the Apply button applies once through the
+    /// button; a mouse click on the favourite button returns focus to the grid.
+    #[gpui::test]
+    fn enter_and_space_click_only_the_focused_inspector_control(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let favourite = |view: &mut VisualTestContext| {
+            view.update(|_, cx| gallery.read(cx).collections.is_favourite("1001"))
+        };
+        let evening = |view: &mut VisualTestContext| {
+            view.update(|_, cx| {
+                gallery.read(cx).collections.collections["Evening"].contains("1001")
+            })
+        };
+
+        let fav = "inspector/favourite";
+        let fav_bounds = shift_tab_to(&mut view, &gallery, fav);
+        for key in ["enter", "space", "enter"] {
+            let was = favourite(&mut view);
+            press(&mut view, key);
+            assert_ne!(
+                favourite(&mut view),
+                was,
+                "{key} did not toggle the favourite"
+            );
+            assert!(
+                !took_apply(&mut view, &gallery),
+                "{key} on the favourite applied"
+            );
+            assert_eq!(
+                focused_name(&mut view).as_deref(),
+                Some(fav),
+                "{key} moved focus off the favourite"
+            );
+        }
+
+        // A mouse click on the favourite while it has keyboard focus returns
+        // focus to the grid: Kit's button doesn't take focus on mouse-down,
+        // so only the click handler moves it. The favourite has kept focus
+        // since its bounds were taken, so the inspector has not scrolled.
+        let was = favourite(&mut view);
+        view.simulate_click(fav_bounds.center(), gpui::Modifiers::default());
+        view.run_until_parked();
+        assert_ne!(
+            favourite(&mut view),
+            was,
+            "a click did not toggle the favourite"
+        );
+        let grid = view.update(|window, cx| gallery.read(cx).focus.is_focused(window));
+        assert!(grid, "a click left focus off the grid");
+
+        let checkbox = "inspector/collection-Evening";
+        shift_tab_to(&mut view, &gallery, checkbox);
+        press(&mut view, "enter");
+        assert!(evening(&mut view), "Enter did not add the item to Evening");
+        assert!(
+            !took_apply(&mut view, &gallery),
+            "Enter on a checkbox applied"
+        );
+        assert_eq!(focused_name(&mut view).as_deref(), Some(checkbox));
+
+        // Key-down alone must not apply; the button's key-up click does.
+        shift_tab_to(&mut view, &gallery, "inspector/apply");
+        view.simulate_keystrokes("enter");
+        view.run_until_parked();
+        assert!(
+            !took_apply(&mut view, &gallery),
+            "Enter key-down on Apply ran Apply"
+        );
+        view.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        view.run_until_parked();
+        assert!(
+            took_apply(&mut view, &gallery),
+            "Enter on the Apply button did not apply"
+        );
     }
 
     #[gpui::test]
@@ -2955,11 +3221,10 @@ mod tests {
         assert!(view.debug_bounds("audio-playback-link").is_some());
         view.update(|window, _| {
             for _ in 0..32 {
-                if window
-                    .context_stack()
-                    .iter()
-                    .any(|ctx| ctx.contains("InspectorPlayback"))
-                {
+                if window.context_stack().iter().any(|ctx| {
+                    ctx.get("focus_target")
+                        .is_some_and(|name| name == "inspector/playback")
+                }) {
                     return;
                 }
                 window.focus_next();

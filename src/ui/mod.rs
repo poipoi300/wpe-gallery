@@ -35,6 +35,12 @@ pub(super) const WARN_BG: u32 = 0x322a24;
 pub(super) const WARN_FG: u32 = 0xf0d5bd;
 pub(super) const WARN_EDGE: u32 = 0x665647;
 
+/// Key context of the browsing and inspector panes. The grid's focus handle
+/// sits on the root above them, so focus inside a pane is on a control.
+/// `bind_gallery_keys` runs Enter and Tab as grid shortcuts only outside this
+/// context: any new focusable area outside the panes needs it too.
+pub(super) const PANE: &str = "GalleryPane";
+
 pub(crate) fn init(cx: &mut App) {
     gpui_component::init(cx);
     Theme::change(ThemeMode::Dark, None, cx);
@@ -482,6 +488,7 @@ impl Render for Gallery {
         .min_h_0();
 
         let gallery = v_flex()
+            .key_context(PANE)
             .w_full()
             .min_w_0()
             .h_full()
@@ -508,6 +515,7 @@ impl Render for Gallery {
         let view = cx.entity().downgrade();
         let measured_width = self.sidebar_width;
         let inspector = v_flex()
+            .key_context(PANE)
             .size_full()
             .child(self.details(cx))
             .on_children_prepainted(move |bounds, _, cx| {
