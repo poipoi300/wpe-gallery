@@ -2653,6 +2653,85 @@ mod tests {
         assert!(shown(&mut view), "F6 left the focused row out of view");
     }
 
+    /// Issue #28: Space on a collection checkbox toggles membership and keeps
+    /// focus there; a mouse click still hands focus back to the grid.
+    #[gpui::test]
+    fn collection_checkbox_keeps_focus_after_space(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (window, gallery) = open_gallery(
+            cx,
+            vec![wallpaper("1001")],
+            Vec::new(),
+            Some(0),
+            test_env(tmp.path()),
+        );
+        mark_all_safe(cx, window, &gallery, 1);
+        window
+            .update(cx, |_, _, cx| {
+                gallery.update(cx, |g, cx| {
+                    for name in ["Evening", "Morning"] {
+                        g.create_collection(name, None, cx).unwrap();
+                    }
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        let evening = "inspector/collection-Evening";
+        let focused = |view: &mut VisualTestContext| {
+            view.update(|window, _| ui::focus_scroll::focused_target(window))
+        };
+        let focused_name =
+            |view: &mut VisualTestContext| focused(view).map(|(name, _)| name.to_string());
+        let member = |view: &mut VisualTestContext| {
+            view.update(|_, cx| {
+                gallery.read(cx).collections.collections["Evening"].contains("1001")
+            })
+        };
+        let shift_tab_to = |view: &mut VisualTestContext, name: &str| {
+            (0..60)
+                .find_map(|_| {
+                    view.simulate_keystrokes("shift-tab");
+                    view.run_until_parked();
+                    focused(view).filter(|(reached, _)| reached == name)
+                })
+                .unwrap_or_else(|| panic!("{name} never took focus"))
+                .1
+        };
+        let morning = "inspector/collection-Morning";
+        let morning_bounds = shift_tab_to(&mut view, morning);
+        let evening_bounds = shift_tab_to(&mut view, evening);
+        // gpui fires a keyboard click on key-up, which keystrokes alone omit.
+        let space = |view: &mut VisualTestContext| {
+            view.simulate_keystrokes("space");
+            view.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("space").unwrap(),
+            });
+            view.run_until_parked();
+        };
+
+        space(&mut view);
+        assert!(member(&mut view), "Space did not add the item");
+        assert_eq!(focused_name(&mut view).as_deref(), Some(evening));
+        space(&mut view);
+        assert!(!member(&mut view), "a second Space did not remove the item");
+        assert_eq!(focused_name(&mut view).as_deref(), Some(evening));
+
+        // A mouse click on Evening while Morning has keyboard focus toggles
+        // Evening and returns keyboard focus to the grid. Backward from the
+        // grid, Morning comes before Evening.
+        view.simulate_keystrokes("escape");
+        view.run_until_parked();
+        // Unmoved bounds mean the inspector has not scrolled since Evening's
+        // were taken, so the click lands on Evening.
+        assert_eq!(shift_tab_to(&mut view, morning), morning_bounds);
+        view.simulate_click(evening_bounds.center(), gpui::Modifiers::default());
+        view.run_until_parked();
+        assert!(member(&mut view), "a click did not add the item");
+        let grid = view.update(|window, cx| gallery.read(cx).focus.is_focused(window));
+        assert!(grid, "a click left focus off the grid");
+    }
+
     #[gpui::test]
     fn inspector_explains_confirmed_renderer_gaps(cx: &mut TestAppContext) {
         use renderer::capabilities::RendererGaps;

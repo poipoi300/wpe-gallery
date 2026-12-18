@@ -420,18 +420,27 @@ impl Gallery {
                 let checked = members.contains(item_id);
                 let coll_name = name.clone();
                 let id = item_id.to_owned();
+                let checkbox = Checkbox::new(SharedString::from(format!("coll-check-{name}")))
+                    .label(name.clone())
+                    .checked(checked);
+                // Kit's own `on_click` hides whether the keyboard or the mouse
+                // clicked. Space keeps focus on the checkbox; a mouse click
+                // returns keyboard focus to the grid. This listener bypasses
+                // Kit's disabled check: guard it if the checkbox ever becomes
+                // `.disabled`.
+                let checkbox = StatefulInteractiveElement::on_click(
+                    checkbox,
+                    cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        this.toggle_collection_membership(&coll_name, &id, cx);
+                        if !event.is_keyboard() {
+                            this.focus.focus(window);
+                        }
+                    }),
+                );
                 list = list.child(
                     div()
                         .focus_target(format!("inspector/collection-{name}"))
-                        .child(
-                            Checkbox::new(SharedString::from(format!("coll-check-{name}")))
-                                .label(name.clone())
-                                .checked(checked)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.toggle_collection_membership(&coll_name, &id, cx);
-                                    this.focus.focus(window);
-                                })),
-                        ),
+                        .child(checkbox),
                 );
             }
             block = block.child(list);
