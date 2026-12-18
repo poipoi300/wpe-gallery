@@ -245,21 +245,24 @@ pub(crate) fn read_project_json(path: &Path) -> Result<serde_json::Value> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(path.join("project.json"))?;
+    let file = options
+        .open(path.join("project.json"))
+        .context("Open project.json")?;
     anyhow::ensure!(
-        file.metadata()?.is_file(),
+        file.metadata().context("Inspect project.json")?.is_file(),
         "project.json must be a regular file"
     );
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(
         &mut std::io::Read::take(file, MAX_PROJECT_BYTES + 1),
         &mut bytes,
-    )?;
+    )
+    .context("Read project.json")?;
     anyhow::ensure!(
         bytes.len() as u64 <= MAX_PROJECT_BYTES,
         "project.json exceeds 4 MiB"
     );
-    Ok(serde_json::from_slice(&bytes)?)
+    serde_json::from_slice(&bytes).context("Parse project.json")
 }
 /// Explains why `linux-wallpaperengine` cannot run a `project.json` object, or
 /// returns `None` when it has a supported wallpaper type and entry file.
@@ -1058,6 +1061,10 @@ mod tests {
         fs::create_dir(&broken).unwrap();
         fs::write(broken.join("project.json"), b"{bad").unwrap();
 
+        // Folder without project.json -> Skipped diagnostic
+        let missing = w1.join("1004");
+        fs::create_dir(&missing).unwrap();
+
         // Symlink item root -> Skipped diagnostic
         #[cfg(unix)]
         {
@@ -1096,8 +1103,22 @@ mod tests {
         assert!(items[0].size > 0);
         assert!(items[0].updated.is_some());
 
-        // Broken + duplicate (+ symlink on unix)
-        assert!(skipped.iter().any(|s| s.path == broken));
+        // Broken + missing + duplicate (+ symlink on unix)
+        let reason = |path: &Path| {
+            skipped
+                .iter()
+                .find(|s| s.path == path)
+                .unwrap_or_else(|| panic!("{} was not skipped", path.display()))
+                .reason
+                .as_str()
+        };
+        let not_found = fs::File::open(missing.join("project.json")).unwrap_err();
+        assert_eq!(reason(&missing), format!("Open project.json: {not_found}"));
+        let broken_reason = reason(&broken);
+        assert!(
+            broken_reason.starts_with("Parse project.json: "),
+            "{broken_reason}"
+        );
         assert!(
             skipped
                 .iter()
