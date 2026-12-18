@@ -642,9 +642,7 @@ gallery opens on a keyboard click of the trigger (`src/ui/popup.rs`).
     when the gallery draws again.
   - Diagnostics, open when a refresh hides its trigger, comes back closed: a
     click on the trigger opens it.
-  - Filters opened by Enter keeps focus through a window resize, which makes
-    the kit draw it from a new state, and Escape still closes it; so it does
-    after Tab moved focus onto a control inside it.
+  - Filters opened by Enter keeps focus through a window resize; see #35.
   - Filters opened by a click, then a click on the scope trigger: the scope
     menu's opener is the grid, not the closing popover's focus.
   - Scope menu opened by a click, then a click on the Filters trigger:
@@ -669,8 +667,41 @@ gallery opens on a keyboard click of the trigger (`src/ui/popup.rs`).
     a mouse open; no opener set on a keyboard popover open; a menu kept
     across opens; the opener recorded inside an open popup; the menu close
     hook taking a new popover's focus; Diagnostics kept open while undrawn;
-    a new kit state not given the focus of the old one; and, from #31, the key-up of a moved Enter not dropped (the menu then
-    opens again).
+    and, from #31, the key-up of a moved Enter not dropped (the menu then
+    opens again). The resize test's mutation, a new kit state not given the
+    focus of the old one, no longer applies: #35 removed the code that
+    handed focus over.
+
+### Keyboard focus across a window resize (#35)
+
+The library split keeps one element id. Its panel layout is a separate
+state keyed by the window width, so each width still lays the panels out
+afresh and the inspector stays at its saved width instead of scaling with
+the window.
+
+- GPUI tests, on the #29 fixture:
+  - Filters, Refresh, the favourite button and Apply, each reached with
+    Shift+Tab, keep focus through a window resize.
+  - Filters opened by Enter, with or without Tab onto a control inside,
+    keeps focus through a resize, and Escape returns focus to its trigger.
+  - The inspector stays at its saved 344 px when the window grows to 1600
+    and shrinks to 1000.
+- What makes each test fail:
+  - On main (d6b59b3), the window width in the split's id gave every
+    header and inspector control a new focus handle on each resize: the
+    focus tests fail, and Escape from Filters goes to the grid. The
+    inspector-width test passes there.
+  - Putting the window width back in the split's id fails the focus tests.
+    Using one layout for every width fails the inspector-width test
+    (408.5 px at 1600).
+- On private headless Sway at 1600×1000 with a synthetic library, a stub
+  `systemctl` and no sound server, resizing the output with `swaymsg`:
+  Filters, reached with Ctrl+F and Tab twice, kept its focus ring at 1300
+  px wide, and Enter then opened it; resized to 1700 with it open, Escape
+  returned focus to the trigger. Apply, reached with Shift+Tab, kept
+  its focus ring, and Shift+Tab then moved on to Review details. The main
+  build lost both: Enter after the resize applied the wallpaper from the
+  grid, and Shift+Tab started again at Apply.
 
 ## Issue #7 local projects
 
