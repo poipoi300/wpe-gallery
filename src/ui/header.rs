@@ -1,6 +1,6 @@
 use super::{
     EDGE, INK, MUTED, WARN_BG, WARN_EDGE, WARN_FG, focus_scroll::FocusTarget, friendly_kind, muted,
-    section, workshop,
+    popup::Popup, section, workshop,
 };
 use crate::{Gallery, browse};
 use gpui::{prelude::*, *};
@@ -11,8 +11,7 @@ use gpui_component::{
     h_flex,
     input::Input,
     label::Label,
-    menu::{DropdownMenu, PopupMenuItem},
-    popover::Popover,
+    menu::PopupMenuItem,
     v_flex,
 };
 
@@ -50,16 +49,8 @@ impl Gallery {
             .items_center()
             .gap_2()
             .child(search)
-            .child(
-                div()
-                    .focus_target("header/scope-menu")
-                    .child(self.scope_menu(cx)),
-            )
-            .child(
-                div()
-                    .focus_target("header/filters")
-                    .child(self.filters_popover(cx)),
-            )
+            .child(self.scope_menu(cx))
+            .child(self.filters_popover(cx))
             .child(self.sort_controls(cx))
             .child(self.refresh_button(cx))
             .when(self.has_diagnostics(), |row| {
@@ -87,13 +78,17 @@ impl Gallery {
             browse::Scope::Collection(name) => (IconName::FolderOpen, truncate_chars(name, 22)),
         };
         let active = !matches!(self.query.scope, browse::Scope::All);
-        Button::new("scope-menu")
+        let trigger = Button::new("scope-menu")
             .small()
             .icon(icon)
             .label(caption)
             .dropdown_caret(true)
-            .when(active, |b| b.primary())
-            .dropdown_menu_with_anchor(Corner::TopLeft, move |mut menu, window, cx| {
+            .when(active, |b| b.primary());
+        self.menu(
+            Popup::ScopeMenu,
+            Corner::TopLeft,
+            trigger,
+            move |mut menu, window, cx| {
                 let Some(gallery) = gallery.upgrade() else {
                     return menu;
                 };
@@ -195,7 +190,9 @@ impl Gallery {
                 }
 
                 menu
-            })
+            },
+            cx,
+        )
     }
 
     fn filters_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -206,20 +203,16 @@ impl Gallery {
         } else {
             format!("Filters · {active_count}")
         };
-        let toggled = view.clone();
-        Popover::new("gallery-filters")
-            .on_open_change(move |open, window, cx| {
-                _ = toggled.update(cx, |this, _| this.popover_toggled(*open, window));
-            })
-            .anchor(Corner::TopLeft)
-            .trigger(
-                Button::new("filters-trigger")
-                    .small()
-                    .icon(IconName::Settings2)
-                    .label(label)
-                    .when(active_count > 0, |b| b.primary()),
-            )
-            .content(move |_, _, cx| {
+        let trigger = Button::new("filters-trigger")
+            .small()
+            .icon(IconName::Settings2)
+            .label(label)
+            .when(active_count > 0, |b| b.primary());
+        self.popover(
+            Popup::Filters,
+            Corner::TopLeft,
+            trigger,
+            move |_, _, cx| {
                 let Some(view) = view.upgrade() else {
                     return v_flex();
                 };
@@ -376,14 +369,16 @@ impl Gallery {
                     .child(header)
                     .child(Divider::horizontal())
                     .child(body)
-            })
+            },
+            cx,
+        )
     }
 
     fn sort_controls(&self, cx: &mut Context<Self>) -> Div {
         let gallery = cx.entity().downgrade();
         let current_key = self.prefs.sort_key;
         let descending = self.prefs.sort_descending;
-        let sort_menu = Button::new("sort-menu")
+        let sort_trigger = Button::new("sort-menu")
             .small()
             .icon(if descending {
                 IconName::SortDescending
@@ -391,8 +386,12 @@ impl Gallery {
                 IconName::SortAscending
             })
             .label(current_key.label())
-            .dropdown_caret(true)
-            .dropdown_menu_with_anchor(Corner::TopLeft, move |mut menu, window, cx| {
+            .dropdown_caret(true);
+        let sort_menu = self.menu(
+            Popup::SortMenu,
+            Corner::TopLeft,
+            sort_trigger,
+            move |mut menu, window, cx| {
                 if let Some(gallery) = gallery.upgrade() {
                     menu = Gallery::focus_menu(&gallery, menu, window, cx);
                     let state = gallery.read(cx);
@@ -409,7 +408,9 @@ impl Gallery {
                     }
                 }
                 menu
-            });
+            },
+            cx,
+        );
 
         let dir_button = Button::new("sort-direction")
             .small()
@@ -470,20 +471,16 @@ impl Gallery {
             (n, false, false) => format!("{n} skipped"),
             (n, _, _) => format!("{} warnings", n + extra),
         };
-        let toggled = view.clone();
-        Popover::new("gallery-diagnostics")
-            .on_open_change(move |open, window, cx| {
-                _ = toggled.update(cx, |this, _| this.popover_toggled(*open, window));
-            })
-            .anchor(Corner::TopRight)
-            .trigger(
-                Button::new("diagnostics-trigger")
-                    .small()
-                    .warning()
-                    .icon(IconName::TriangleAlert)
-                    .label(label),
-            )
-            .content(move |_, _, cx| {
+        let trigger = Button::new("diagnostics-trigger")
+            .small()
+            .warning()
+            .icon(IconName::TriangleAlert)
+            .label(label);
+        self.popover(
+            Popup::Diagnostics,
+            Corner::TopRight,
+            trigger,
+            move |_, _, cx| {
                 let Some(view) = view.upgrade() else {
                     return v_flex();
                 };
@@ -627,6 +624,8 @@ impl Gallery {
                     .child(Label::new("Library diagnostics").font_semibold())
                     .child(Divider::horizontal())
                     .child(body)
-            })
+            },
+            cx,
+        )
     }
 }

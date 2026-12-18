@@ -135,8 +135,12 @@ struct Gallery {
     _focus_watch: [Subscription; 2],
     /// The device of the last key or mouse press; see `ui::Modality`.
     modality: ui::Modality,
-    /// The focus at the last mouse press; see `Gallery::opener`.
-    pointer_focus: Option<WeakFocusHandle>,
+    /// The focus at the last mouse press or keyboard opening of a menu or
+    /// popover; see `Gallery::opener`. None for a press while a menu or
+    /// popover is open.
+    press_focus: Option<WeakFocusHandle>,
+    /// The open header and inspector menus and popovers; see `ui::popup`.
+    popups: ui::popup::Popups,
     /// The opener of the open header or inspector popover; see
     /// `Gallery::popover_toggled`.
     popover_opener: Option<WeakFocusHandle>,
@@ -363,7 +367,8 @@ impl Gallery {
             held: None,
             _focus_watch: Self::watch_focus(window, cx),
             modality: ui::Modality::default(),
-            pointer_focus: None,
+            press_focus: None,
+            popups: ui::popup::Popups::default(),
             popover_opener: None,
             query: browse::Query::default(),
             facets: browse::Facets::default(),
@@ -3652,6 +3657,219 @@ mod tests {
         })
     }
 
+    /// Issue #33: Enter, Space or Down on a focused menu trigger opens its
+    /// menu with the first item selected, so a second Enter chooses that
+    /// item, and focus returns to the trigger. That Enter's key-up does not
+    /// open the menu again, and Down does not move the grid selection.
+    #[gpui::test]
+    fn menu_triggers_open_from_the_keyboard(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        // Rows of wallpapers, so Down on the grid would move the selection.
+        let more = (2..=12).map(|n| wallpaper(&format!("10{n:02}"))).collect();
+        let (mut view, gallery) = inspector_fixture_with(cx, tmp.path(), more);
+        let selected =
+            |view: &mut VisualTestContext| view.update(|_, cx| gallery.read(cx).selected);
+        view.update(|window, cx| gallery.read(cx).focus.focus(window));
+        view.simulate_keystrokes("down");
+        view.run_until_parked();
+        assert_ne!(
+            selected(&mut view),
+            0,
+            "Down on the grid kept the selection"
+        );
+        view.simulate_keystrokes("up");
+        view.run_until_parked();
+        assert_eq!(selected(&mut view), 0);
+        let state = |view: &mut VisualTestContext| {
+            view.update(|_, cx| {
+                let g = gallery.read(cx);
+                (
+                    g.query.scope.clone(),
+                    g.prefs.sort_key,
+                    g.output.as_ref().map(|key| key.label().to_owned()),
+                )
+            })
+        };
+        for key in ["enter", "space", "down"] {
+            // Each trigger's first item differs from the state it shows.
+            view.update(|_, cx| {
+                gallery.update(cx, |g, cx| {
+                    g.set_scope(browse::Scope::Favourites, cx);
+                    g.set_sort_key(browse::SortKey::Size, cx);
+                    g.output = Some(g.outputs[1].key());
+                })
+            });
+            view.run_until_parked();
+            for trigger in ["header/scope-menu", "header/sort-menu", "inspector/display"] {
+                shift_tab_to(&mut view, &gallery, trigger);
+                if key == "down" {
+                    view.simulate_keystrokes(key);
+                    view.run_until_parked();
+                } else {
+                    press(&mut view, key);
+                }
+                assert!(
+                    focus_in(&mut view, "PopupMenu"),
+                    "{key} did not open {trigger}"
+                );
+                assert_eq!(selected(&mut view), 0, "{key} moved the selection");
+                press(&mut view, "enter");
+                assert_eq!(
+                    focused_outside_popups(&mut view).as_deref(),
+                    Some(trigger),
+                    "choosing from {trigger}, opened by {key}, left its trigger"
+                );
+                assert!(!took_apply(&mut view, &gallery), "Enter applied");
+            }
+            let first_output = view.update(|_, cx| gallery.read(cx).outputs[0].key());
+            assert_eq!(
+                state(&mut view),
+                (
+                    browse::Scope::All,
+                    browse::SortKey::Title,
+                    Some(first_output.label().to_owned()),
+                ),
+                "{key} opened a menu without its first item selected"
+            );
+        }
+    }
+
+    /// Issue #33: Enter or Space on a focused popover trigger opens the
+    /// popover with focus inside it. Escape closes it back to the trigger;
+    /// a mouse click on the trigger closes it and returns focus to the grid.
+    /// Opened by mouse, Diagnostics and the sort menu stay open when the
+    /// gallery draws again.
+    #[gpui::test]
+    fn popover_triggers_open_from_the_keyboard(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        // A skipped folder shows the Diagnostics trigger.
+        view.update(|_, cx| {
+            gallery.update(cx, |g, cx| {
+                g.skipped = vec![library::Skipped {
+                    path: tmp.path().join("broken"),
+                    reason: "no project.json".into(),
+                }];
+                cx.notify();
+            })
+        });
+        view.run_until_parked();
+        for key in ["enter", "space"] {
+            for trigger in ["header/filters", "header/diagnostics", "inspector/settings"] {
+                shift_tab_to(&mut view, &gallery, trigger);
+                press(&mut view, key);
+                assert!(
+                    focus_in(&mut view, "Popover"),
+                    "{key} did not open {trigger}"
+                );
+                press(&mut view, "escape");
+                assert_eq!(
+                    focused_outside_popups(&mut view).as_deref(),
+                    Some(trigger),
+                    "Escape closed {trigger}, opened by {key}, off its trigger"
+                );
+            }
+        }
+        // Opened by mouse, a popover and a menu stay open when the gallery
+        // draws again.
+        for (trigger, popup) in [
+            ("header/diagnostics", "Popover"),
+            ("header/sort-menu", "PopupMenu"),
+        ] {
+            let bounds = shift_tab_to(&mut view, &gallery, trigger);
+            view.simulate_click(bounds.center(), Modifiers::default());
+            view.run_until_parked();
+            view.update(|_, cx| gallery.update(cx, |_, cx| cx.notify()));
+            view.run_until_parked();
+            assert!(focus_in(&mut view, popup), "{trigger} closed on a redraw");
+            press(&mut view, "escape");
+            assert_eq!(focused_outside_popups(&mut view).as_deref(), Some(trigger));
+        }
+
+        let bounds = shift_tab_to(&mut view, &gallery, "header/filters");
+        press(&mut view, "enter");
+        assert!(focus_in(&mut view, "Popover"), "Enter did not open Filters");
+        view.simulate_click(bounds.center(), Modifiers::default());
+        view.run_until_parked();
+        assert!(
+            !focus_in(&mut view, "Popover"),
+            "the click left Filters open"
+        );
+        assert!(
+            grid_focused(&mut view, &gallery),
+            "closing Filters by mouse left focus off the grid"
+        );
+    }
+
+    /// Issue #33: Diagnostics, open while its trigger goes away, as when a
+    /// refresh finds no problems, comes back closed: a click opens it.
+    #[gpui::test]
+    fn diagnostics_hidden_while_open_come_back_closed(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let skipped = vec![library::Skipped {
+            path: tmp.path().join("broken"),
+            reason: "no project.json".into(),
+        }];
+        let set_skipped = |view: &mut VisualTestContext, skipped: Vec<library::Skipped>| {
+            view.update(|_, cx| {
+                gallery.update(cx, |g, cx| {
+                    g.skipped = skipped;
+                    cx.notify();
+                })
+            });
+            view.run_until_parked();
+        };
+        set_skipped(&mut view, skipped.clone());
+        shift_tab_to(&mut view, &gallery, "header/diagnostics");
+        press(&mut view, "enter");
+        assert!(
+            focus_in(&mut view, "Popover"),
+            "Enter did not open Diagnostics"
+        );
+        set_skipped(&mut view, Vec::new());
+        set_skipped(&mut view, skipped);
+        let bounds = shift_tab_to(&mut view, &gallery, "header/diagnostics");
+        view.simulate_click(bounds.center(), Modifiers::default());
+        view.run_until_parked();
+        assert!(
+            focus_in(&mut view, "Popover"),
+            "Diagnostics came back open, so the click closed them"
+        );
+    }
+
+    /// Issue #33: a popover opened by keyboard keeps focus when a window
+    /// resize makes the kit draw it from a new state, so Escape still
+    /// closes it. So it does with focus on a control inside, which the
+    /// resize replaces too.
+    #[gpui::test]
+    fn a_popover_keeps_focus_across_a_resize(cx: &mut TestAppContext) {
+        use gpui::{px, size};
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        for (width, tabs) in [(1300., 0), (1320., 1)] {
+            shift_tab_to(&mut view, &gallery, "header/filters");
+            press(&mut view, "enter");
+            assert!(focus_in(&mut view, "Popover"), "Enter did not open Filters");
+            for _ in 0..tabs {
+                press(&mut view, "tab");
+            }
+            view.simulate_resize(size(px(width), px(900.)));
+            view.run_until_parked();
+            assert!(
+                focus_in(&mut view, "Popover"),
+                "the resize took focus from Filters after {tabs} Tab"
+            );
+            press(&mut view, "escape");
+            assert!(
+                !focus_in(&mut view, "Popover"),
+                "Escape did not close Filters"
+            );
+        }
+    }
+
     /// Issue #32: a mouse press on the Filters trigger while the scope menu
     /// is open closes the menu and opens Filters, which keeps focus, so
     /// Escape closes it.
@@ -3677,6 +3895,37 @@ mod tests {
         assert!(in_popover(&mut view), "Filters did not take focus");
         press(&mut view, "escape");
         assert!(!in_popover(&mut view), "Escape did not close Filters");
+    }
+
+    /// Issue #33: a menu opened by mouse while a popover holds focus does
+    /// not take the popover's focus, about to vanish, as its opener: the
+    /// opener is the grid.
+    #[gpui::test]
+    fn a_menu_opened_from_a_popover_does_not_return_into_it(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let scope = shift_tab_to(&mut view, &gallery, "header/scope-menu");
+        let filters = shift_tab_to(&mut view, &gallery, "header/filters");
+        view.simulate_click(filters.center(), Modifiers::default());
+        view.run_until_parked();
+        assert!(focus_in(&mut view, "Popover"), "Filters did not open");
+        view.simulate_click(scope.center(), Modifiers::default());
+        view.run_until_parked();
+        assert!(
+            focus_in(&mut view, "PopupMenu"),
+            "the scope menu did not open"
+        );
+        let opener = view.update(|_, cx| {
+            let g = gallery.read(cx);
+            g.press_focus
+                .as_ref()
+                .and_then(gpui::WeakFocusHandle::upgrade)
+        });
+        assert_eq!(
+            opener, None,
+            "the menu took the closing popover's focus as its opener"
+        );
     }
 
     /// Issue #31: the New collection dialog, opened from the keyboard,

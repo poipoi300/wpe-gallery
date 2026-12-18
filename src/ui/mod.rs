@@ -6,6 +6,7 @@ pub(crate) mod focus_scroll;
 mod header;
 mod inspector;
 mod playback;
+pub(crate) mod popup;
 #[cfg(target_os = "linux")]
 mod projects;
 mod property_editor;
@@ -491,7 +492,8 @@ impl Gallery {
     /// Records each mouse press: the last input becomes the pointer, and
     /// the focus it found is the opener of any menu or popover it opens.
     /// The listener sees every press, even inside a popover, which hides
-    /// the panes from hit tests.
+    /// the panes from hit tests. While a menu or popover is open, focus is
+    /// in it and about to vanish, so the press records no opener.
     fn pointer_watch(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let gallery = cx.entity().downgrade();
         canvas(
@@ -503,7 +505,7 @@ impl Gallery {
                         let focus = window.focused(cx).map(|handle| handle.downgrade());
                         _ = down.update(cx, |this, _| {
                             this.modality = Modality::Pointer;
-                            this.pointer_focus = focus;
+                            this.press_focus = focus.filter(|_| !this.popups.any_open());
                         });
                     }
                 });
@@ -522,11 +524,12 @@ impl Gallery {
     }
 
     /// The element that held focus before the menu or popover now opening
-    /// took it: the focus at the mouse press that opened it, else the grid.
+    /// took it: the focus at the mouse press or keyboard click that opened
+    /// it ([`popup`]), else the grid.
     /// Menus return focus there when they close (`focus_menu`), and
     /// popovers when closed by keyboard (`popover_toggled`).
     fn opener(&self) -> FocusHandle {
-        self.pointer_focus
+        self.press_focus
             .as_ref()
             .and_then(WeakFocusHandle::upgrade)
             .unwrap_or_else(|| self.focus.clone())
@@ -627,7 +630,8 @@ impl Gallery {
 /// gpui-component 0.5.1 reports every menu choice as a keyboard click
 /// (`PopupMenu::confirm` passes `ClickEvent::default()`), and a popover's
 /// `on_open_change` doesn't say how it closed, so their handlers ask this
-/// instead. Kit 0.10 passes menus the real click.
+/// instead. Kit 0.10 passes menus the real click. Remove this together
+/// with [`popup`], the keyboard opening of menus and popovers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Modality {
     #[default]
@@ -664,6 +668,7 @@ fn is_tracked_key(key: &str) -> bool {
 
 impl Render for Gallery {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.forget_undrawn_popups();
         #[cfg(test)]
         {
             self.renders += 1;

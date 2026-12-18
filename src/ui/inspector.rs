@@ -1,6 +1,6 @@
 use super::{
     EDGE, MUTED, WARN_BG, WARN_EDGE, WARN_FG, focus_scroll::FocusTarget, friendly_kind, muted,
-    section, workshop,
+    popup::Popup, section, workshop,
 };
 use crate::{Gallery, media, preferences::ThumbnailSize, surface};
 use gpui::{prelude::*, *};
@@ -12,8 +12,7 @@ use gpui_component::{
     divider::Divider,
     h_flex,
     label::Label,
-    menu::{DropdownMenu, PopupMenuItem},
-    popover::Popover,
+    menu::PopupMenuItem,
     switch::Switch,
     tag::Tag,
     v_flex,
@@ -39,7 +38,7 @@ impl Gallery {
                 "No connected displays".into()
             }
         });
-        Button::new("output")
+        let trigger = Button::new("output")
             .small()
             .label(caption)
             .tooltip(if let (None, Some(key)) = (output, &self.output) {
@@ -49,8 +48,12 @@ impl Gallery {
             })
             .icon(IconName::PanelBottom)
             .dropdown_caret(true)
-            .disabled(self.manual_change_busy())
-            .dropdown_menu_with_anchor(Corner::TopRight, move |mut menu, window, cx| {
+            .disabled(self.manual_change_busy());
+        self.menu(
+            Popup::DisplayMenu,
+            Corner::TopRight,
+            trigger,
+            move |mut menu, window, cx| {
                 if let Some(gallery) = gallery.upgrade() {
                     menu = Gallery::focus_menu(&gallery, menu, window, cx);
                     let state = gallery.read(cx);
@@ -153,25 +156,23 @@ impl Gallery {
                     }
                 }
                 menu
-            })
+            },
+            cx,
+        )
     }
 
     fn settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
-        let toggled = view.clone();
-        Popover::new("gallery-settings")
-            .on_open_change(move |open, window, cx| {
-                _ = toggled.update(cx, |this, _| this.popover_toggled(*open, window));
-            })
-            .anchor(Corner::TopRight)
-            .trigger(
-                Button::new("settings-gear")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Settings)
-                    .tooltip("Gallery settings"),
-            )
-            .content(move |_, _, cx| {
+        let trigger = Button::new("settings-gear")
+            .small()
+            .ghost()
+            .icon(IconName::Settings)
+            .tooltip("Gallery settings");
+        self.popover(
+            Popup::Settings,
+            Corner::TopRight,
+            trigger,
+            move |_, _, cx| {
                 let Some(view) = view.upgrade() else {
                     return v_flex();
                 };
@@ -330,7 +331,9 @@ impl Gallery {
                                     }),
                             )
                     })
-            })
+            },
+            cx,
+        )
     }
 
     fn review(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -475,11 +478,7 @@ impl Gallery {
             .h(px(52.))
             .flex_shrink_0()
             .child(self.output_menu(cx))
-            .child(
-                div()
-                    .focus_target("inspector/settings")
-                    .child(self.settings(cx)),
-            );
+            .child(self.settings(cx));
         let Some(item) = self.selected_visible().map(|i| &self.items[i]) else {
             return pane.child(tools).child(
                 v_flex()
