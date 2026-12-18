@@ -70,7 +70,6 @@ impl Gallery {
         if !cfg!(target_os = "linux") {
             return;
         }
-        self.focus.focus(window);
         let original = match Settings::read(&self.automation_path()) {
             Ok(settings) => settings,
             Err(error) => {

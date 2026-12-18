@@ -21,6 +21,7 @@ use gpui_component::{
     h_flex,
     label::Label,
     list::ListItem,
+    menu::PopupMenu,
     resizable::{h_resizable, resizable_panel},
     tag::Tag,
     v_flex, v_virtual_list,
@@ -404,6 +405,9 @@ impl Gallery {
     /// elsewhere (on nothing, or on a control no longer drawn) is not
     /// recorded, and losing focus ends every press under way: their key-ups
     /// would never come, and the next press of that key would be dropped.
+    ///
+    /// Every key-down in the window also makes the keyboard the last input
+    /// ([`Modality`]).
     pub(crate) fn watch_focus(window: &mut Window, cx: &mut Context<Self>) -> [Subscription; 2] {
         let lost = cx.on_focus_lost(window, |this, window, cx| {
             this.click_presses.clear();
@@ -415,12 +419,14 @@ impl Gallery {
         let home = window.window_handle();
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
             let key = &event.keystroke;
-            if window.window_handle() != home || !is_click_key_name(&key.key) {
+            if window.window_handle() != home {
                 return;
             }
             let focus = window.focused(cx);
             _ = gallery.update(cx, |this, cx| {
-                if this.focus.contains_focused(window, cx)
+                this.modality = Modality::Keyboard;
+                if is_click_key_name(&key.key)
+                    && this.focus.contains_focused(window, cx)
                     && !this.click_presses.iter().any(|press| press.key == key.key)
                 {
                     this.click_presses.push(ClickPress {
@@ -457,6 +463,144 @@ impl Gallery {
             window.prevent_default();
         }
     }
+
+    /// Records each mouse press: the last input becomes the pointer, and
+    /// the focus it found is the opener of any menu or popover it opens.
+    /// The listener sees every press, even inside a popover, which hides
+    /// the panes from hit tests.
+    fn pointer_watch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let gallery = cx.entity().downgrade();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let down = gallery.clone();
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let focus = window.focused(cx).map(|handle| handle.downgrade());
+                        _ = down.update(cx, |this, _| {
+                            this.modality = Modality::Pointer;
+                            this.pointer_focus = focus;
+                        });
+                    }
+                });
+                // Kit menu items act on the release, so the release counts
+                // too, in case a key went down between press and release.
+                let up = gallery.clone();
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        _ = up.update(cx, |this, _| this.modality = Modality::Pointer);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    /// The element that held focus before the menu or popover now opening
+    /// took it: the focus at the mouse press that opened it, else the grid.
+    /// Menus return focus there when they close (`focus_menu`), and
+    /// popovers when closed by keyboard (`popover_toggled`).
+    fn opener(&self) -> FocusHandle {
+        self.pointer_focus
+            .as_ref()
+            .and_then(WeakFocusHandle::upgrade)
+            .unwrap_or_else(|| self.focus.clone())
+    }
+
+    /// Sets up `menu`, a header or inspector menu that `gallery` builds.
+    /// The menu returns focus to its opener when it closes. Closed by mouse,
+    /// with a choice or without, it sends focus on to the grid, unless the
+    /// choice opened a dialog: that dialog has focus then.
+    pub(crate) fn focus_menu(
+        gallery: &Entity<Self>,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let weak = gallery.downgrade();
+        let this = cx.entity();
+        // Kit emits DismissEvent, then focuses the opener; subscribers run
+        // after both, and after a dialog that the choice deferred.
+        cx.subscribe_in(&this, window, move |_, _, _: &DismissEvent, window, cx| {
+            if window.has_active_dialog(cx) {
+                return;
+            }
+            _ = weak.update(cx, |gallery, _| {
+                if gallery.modality == Modality::Pointer {
+                    gallery.focus.focus(window);
+                }
+            });
+        })
+        .detach();
+        menu.action_context(gallery.read(cx).opener())
+    }
+
+    /// The click handler of a menu item of `gallery` that runs `choose`.
+    /// Focus is the menu's ([`Gallery::focus_menu`]).
+    pub(crate) fn menu_choice(
+        gallery: &WeakEntity<Self>,
+        choose: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let gallery = gallery.clone();
+        move |_, _, cx| {
+            _ = gallery.update(cx, |this, cx| choose(this, cx));
+        }
+    }
+
+    /// Opens a dialog from a menu item of `gallery`. Chosen by keyboard,
+    /// the dialog closes back to the menu's opener; by mouse, to the grid.
+    pub(crate) fn open_from_menu(
+        gallery: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+        open: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let gallery = gallery.clone();
+        // After the menu has closed and returned focus to its opener, so
+        // the dialog records that focus to return to.
+        window.defer(cx, move |window, cx| {
+            _ = gallery.update(cx, |this, cx| {
+                if this.modality == Modality::Pointer {
+                    this.focus.focus(window);
+                }
+                open(this, window, cx);
+            });
+        });
+    }
+
+    /// `Popover::on_open_change` of the header and inspector popovers. An
+    /// opening popover remembers its opener. Closed by keyboard (Escape, or
+    /// a button inside pressed with Space or Enter), it returns focus
+    /// there; closed by mouse, to the grid.
+    pub(crate) fn popover_toggled(&mut self, open: bool, window: &mut Window) {
+        if open {
+            self.popover_opener = Some(self.opener().downgrade());
+            return;
+        }
+        let target = match self.modality {
+            Modality::Keyboard => self
+                .popover_opener
+                .as_ref()
+                .and_then(WeakFocusHandle::upgrade),
+            Modality::Pointer => None,
+        };
+        target.unwrap_or_else(|| self.focus.clone()).focus(window);
+    }
+}
+
+/// The device of the last key or mouse press in the gallery window, set by
+/// `watch_focus` and `pointer_watch`.
+///
+/// gpui-component 0.5.1 reports every menu choice as a keyboard click
+/// (`PopupMenu::confirm` passes `ClickEvent::default()`), and a popover's
+/// `on_open_change` doesn't say how it closed, so their handlers ask this
+/// instead. Kit 0.10 passes menus the real click.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Modality {
+    #[default]
+    Keyboard,
+    Pointer,
 }
 
 /// An Enter or Space press: its key and the element focused when it went
@@ -649,6 +793,7 @@ impl Render for Gallery {
             .track_focus(&self.focus)
             .key_context("Gallery")
             .capture_key_up(cx.listener(Self::drop_moved_click_key))
+            .child(self.pointer_watch(cx))
             .size_full()
             .bg(rgb(0x161717))
             .font_family("Inter")
@@ -709,12 +854,16 @@ impl Render for Gallery {
                 #[cfg(target_os = "linux")]
                 let root = root.on_action(cx.listener(
                     |this, _: &crate::OpenLocalProjects, window, cx| {
+                        // A shortcut's dialog closes back to the grid.
+                        this.focus.focus(window);
                         this.open_local_projects(window, cx);
                     },
                 ));
                 root
             })
             .on_action(cx.listener(|this, _: &OpenAutomation, window, cx| {
+                // A shortcut's dialog closes back to the grid.
+                this.focus.focus(window);
                 this.open_automation(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextPlaylistWallpaper, _, cx| {

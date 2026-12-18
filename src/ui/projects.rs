@@ -1070,7 +1070,6 @@ impl Render for Projects {
 
 impl Gallery {
     pub(crate) fn open_local_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window);
         let preferences = self.env.preferences_path.clone();
         let root = self.env.projects_root.clone();
         let panel = cx.new(|cx| Projects::new(preferences, root, window, cx));

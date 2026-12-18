@@ -42,7 +42,6 @@ impl Gallery {
     ) {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Display profile name"));
         let gallery = cx.entity().downgrade();
-        self.focus.focus(window);
         let field = input.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             let field = field.clone();
@@ -79,17 +78,12 @@ impl Gallery {
         input.update(cx, |state, cx| state.focus(window, cx));
     }
 
-    /// The scope menu's New collection…: the dialog returns focus to the
-    /// grid when it closes.
-    pub(crate) fn new_collection_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window);
-        self.open_new_collection_dialog(None, window, cx);
-    }
-
-    /// Opens the New collection dialog. Unlike the other dialogs here, it
-    /// leaves focus alone, so closing it returns focus to the element focused
-    /// now (`Root::open_dialog` records it): the inspector's New collection…
-    /// button when pressed from the keyboard.
+    /// Opens the New collection dialog. Like every dialog opener, it leaves
+    /// focus alone, so closing the dialog returns focus to the element
+    /// focused now (`Root::open_dialog` records it): the inspector's New
+    /// collection… button when pressed from the keyboard. Callers that want
+    /// the grid focus it first, as `Gallery::open_from_menu` does after a
+    /// mouse choice.
     pub(crate) fn open_new_collection_dialog(
         &mut self,
         initial_id: Option<String>,
@@ -171,8 +165,6 @@ impl Gallery {
         let error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let gallery = cx.entity().downgrade();
 
-        self.focus.focus(window);
-
         let dialog_input = input.clone();
         let dialog_error = error.clone();
         let ok_input = input.clone();
@@ -233,7 +225,6 @@ impl Gallery {
     ) {
         let error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let gallery = cx.entity().downgrade();
-        self.focus.focus(window);
         let dialog_error = error.clone();
         let ok_error = error.clone();
 

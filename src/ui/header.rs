@@ -50,8 +50,16 @@ impl Gallery {
             .items_center()
             .gap_2()
             .child(search)
-            .child(self.scope_menu(cx))
-            .child(self.filters_popover(cx))
+            .child(
+                div()
+                    .focus_target("header/scope-menu")
+                    .child(self.scope_menu(cx)),
+            )
+            .child(
+                div()
+                    .focus_target("header/filters")
+                    .child(self.filters_popover(cx)),
+            )
             .child(self.sort_controls(cx))
             .child(self.refresh_button(cx))
             .when(self.has_diagnostics(), |row| {
@@ -85,12 +93,12 @@ impl Gallery {
             .label(caption)
             .dropdown_caret(true)
             .when(active, |b| b.primary())
-            .dropdown_menu_with_anchor(Corner::TopLeft, move |mut menu, _, cx| {
+            .dropdown_menu_with_anchor(Corner::TopLeft, move |mut menu, window, cx| {
                 let Some(gallery) = gallery.upgrade() else {
                     return menu;
                 };
+                menu = Gallery::focus_menu(&gallery, menu, window, cx);
                 let state = gallery.read(cx);
-                menu = menu.action_context(state.focus.clone());
                 let collections_unavailable = state.collections_error.is_some();
                 let all_count = state.scope_counts.all;
                 let fav_count = state.scope_counts.favourites;
@@ -109,12 +117,9 @@ impl Gallery {
                 menu = menu.item(
                     PopupMenuItem::new(format!("All wallpapers ({all_count})"))
                         .checked(matches!(current_scope, browse::Scope::All))
-                        .on_click(move |_, window, cx| {
-                            _ = g_all.update(cx, |this, cx| {
+                        .on_click(Gallery::menu_choice(&g_all, move |this, cx| {
                                 this.set_scope(browse::Scope::All, cx);
-                                this.focus.focus(window);
-                            });
-                        }),
+                            })),
                 );
 
                 let g_fav = gallery.downgrade();
@@ -127,12 +132,9 @@ impl Gallery {
                     PopupMenuItem::new(fav_label)
                         .checked(matches!(current_scope, browse::Scope::Favourites))
                         .disabled(collections_unavailable)
-                        .on_click(move |_, window, cx| {
-                            _ = g_fav.update(cx, |this, cx| {
+                        .on_click(Gallery::menu_choice(&g_fav, move |this, cx| {
                                 this.set_scope(browse::Scope::Favourites, cx);
-                                this.focus.focus(window);
-                            });
-                        }),
+                            })),
                 );
 
                 if !collection_names.is_empty() {
@@ -146,12 +148,9 @@ impl Gallery {
                             PopupMenuItem::new(format!("{} ({count})", truncate_chars(&name, 36)))
                                 .checked(checked)
                                 .disabled(collections_unavailable)
-                                .on_click(move |_, window, cx| {
-                                    _ = g_col.update(cx, |this, cx| {
+                                .on_click(Gallery::menu_choice(&g_col, move |this, cx| {
                                         this.set_scope(browse::Scope::Collection(target.clone()), cx);
-                                        this.focus.focus(window);
-                                    });
-                                }),
+                                    })),
                         );
                     }
                 }
@@ -163,11 +162,8 @@ impl Gallery {
                         .icon(IconName::Plus)
                         .disabled(collections_unavailable)
                         .on_click(move |_, window, cx| {
-                            let g_new = g_new.clone();
-                            window.defer(cx, move |window, cx| {
-                                _ = g_new.update(cx, |this, cx| {
-                                    this.new_collection_from_menu(window, cx);
-                                });
+                            Gallery::open_from_menu(&g_new, window, cx, |this, window, cx| {
+                                this.open_new_collection_dialog(None, window, cx);
                             });
                         }),
                 );
@@ -179,16 +175,9 @@ impl Gallery {
                         PopupMenuItem::new("Rename collection…")
                             .disabled(collections_unavailable)
                             .on_click(move |_, window, cx| {
-                                let g_rename = g_rename.clone();
-                                let rename_target = rename_target.clone();
-                                window.defer(cx, move |window, cx| {
-                                    _ = g_rename.update(cx, |this, cx| {
-                                        this.open_rename_collection_dialog(
-                                            rename_target,
-                                            window,
-                                            cx,
-                                        );
-                                    });
+                                let target = rename_target.clone();
+                                Gallery::open_from_menu(&g_rename, window, cx, |this, window, cx| {
+                                    this.open_rename_collection_dialog(target, window, cx);
                                 });
                             }),
                     );
@@ -197,16 +186,9 @@ impl Gallery {
                         PopupMenuItem::new("Delete collection…")
                             .disabled(collections_unavailable)
                             .on_click(move |_, window, cx| {
-                                let g_delete = g_delete.clone();
-                                let delete_target = active_name.clone();
-                                window.defer(cx, move |window, cx| {
-                                    _ = g_delete.update(cx, |this, cx| {
-                                        this.open_delete_collection_dialog(
-                                            delete_target,
-                                            window,
-                                            cx,
-                                        );
-                                    });
+                                let target = active_name.clone();
+                                Gallery::open_from_menu(&g_delete, window, cx, |this, window, cx| {
+                                    this.open_delete_collection_dialog(target, window, cx);
                                 });
                             }),
                     );
@@ -218,18 +200,16 @@ impl Gallery {
 
     fn filters_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
-        let focus = self.focus.clone();
         let active_count = self.query.active_filter_count();
         let label = if active_count == 0 {
             "Filters".to_owned()
         } else {
             format!("Filters · {active_count}")
         };
+        let toggled = view.clone();
         Popover::new("gallery-filters")
-            .on_open_change(move |open, window, _| {
-                if !open {
-                    focus.focus(window);
-                }
+            .on_open_change(move |open, window, cx| {
+                _ = toggled.update(cx, |this, _| this.popover_toggled(*open, window));
             })
             .anchor(Corner::TopLeft)
             .trigger(
@@ -412,22 +392,19 @@ impl Gallery {
             })
             .label(current_key.label())
             .dropdown_caret(true)
-            .dropdown_menu_with_anchor(Corner::TopLeft, move |mut menu, _, cx| {
+            .dropdown_menu_with_anchor(Corner::TopLeft, move |mut menu, window, cx| {
                 if let Some(gallery) = gallery.upgrade() {
+                    menu = Gallery::focus_menu(&gallery, menu, window, cx);
                     let state = gallery.read(cx);
-                    menu = menu.action_context(state.focus.clone());
                     let current = state.prefs.sort_key;
                     for key in browse::SortKey::ALL {
                         let g = gallery.downgrade();
                         menu = menu.item(
                             PopupMenuItem::new(key.label())
                                 .checked(key == current)
-                                .on_click(move |_, window, cx| {
-                                    _ = g.update(cx, |this, cx| {
-                                        this.set_sort_key(key, cx);
-                                        this.focus.focus(window);
-                                    });
-                                }),
+                                .on_click(Gallery::menu_choice(&g, move |this, cx| {
+                                    this.set_sort_key(key, cx);
+                                })),
                         );
                     }
                 }
@@ -483,7 +460,6 @@ impl Gallery {
 
     fn diagnostics_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
-        let focus = self.focus.clone();
         let skipped_count = self.skipped.len();
         let has_coll_err = self.collections_error.is_some();
         let has_renderer_warn = self.has_renderer_web_warning();
@@ -494,11 +470,10 @@ impl Gallery {
             (n, false, false) => format!("{n} skipped"),
             (n, _, _) => format!("{} warnings", n + extra),
         };
+        let toggled = view.clone();
         Popover::new("gallery-diagnostics")
-            .on_open_change(move |open, window, _| {
-                if !open {
-                    focus.focus(window);
-                }
+            .on_open_change(move |open, window, cx| {
+                _ = toggled.update(cx, |this, _| this.popover_toggled(*open, window));
             })
             .anchor(Corner::TopRight)
             .trigger(

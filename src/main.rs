@@ -127,8 +127,16 @@ struct Gallery {
     _search_subscription: Subscription,
     /// The Enter and Space presses under way; see `Gallery::watch_focus`.
     click_presses: Vec<ui::ClickPress>,
-    /// Focus-lost listener and key-down interceptor of `watch_focus`.
+    /// Focus-lost listener and key-down interceptor of `watch_focus`, which
+    /// also records key presses in `modality`.
     _focus_watch: [Subscription; 2],
+    /// The device of the last key or mouse press; see `ui::Modality`.
+    modality: ui::Modality,
+    /// The focus at the last mouse press; see `Gallery::opener`.
+    pointer_focus: Option<WeakFocusHandle>,
+    /// The opener of the open header or inspector popover; see
+    /// `Gallery::popover_toggled`.
+    popover_opener: Option<WeakFocusHandle>,
     query: browse::Query,
     facets: browse::Facets,
     scope_counts: browse::ScopeCounts,
@@ -350,6 +358,9 @@ impl Gallery {
             _search_subscription: search_subscription,
             click_presses: Vec::new(),
             _focus_watch: Self::watch_focus(window, cx),
+            modality: ui::Modality::default(),
+            pointer_focus: None,
+            popover_opener: None,
             query: browse::Query::default(),
             facets: browse::Facets::default(),
             scope_counts: browse::ScopeCounts::default(),
@@ -2534,13 +2545,16 @@ mod tests {
             assert!(gallery.read(cx).focus.is_focused(window));
         });
 
-        // The scope menu's New collection…, here with the search box
-        // focused: closing the dialog returns focus to the grid, so the
-        // shortcuts work.
+        // The scope menu's New collection… chosen by mouse, here with the
+        // search box focused: closing the dialog returns focus to the grid,
+        // so the shortcuts work.
         vcx.update(|window, cx| {
             let search = gallery.read(cx).search_input.clone();
             search.update(cx, |s, cx| s.focus(window, cx));
-            gallery.update(cx, |g, cx| g.new_collection_from_menu(window, cx));
+            gallery.update(cx, |g, _| g.modality = ui::Modality::Pointer);
+            Gallery::open_from_menu(&gallery.downgrade(), window, cx, |g, window, cx| {
+                g.open_new_collection_dialog(None, window, cx);
+            });
         });
         vcx.run_until_parked();
         // Type collection name and confirm with Enter
@@ -3418,6 +3432,206 @@ mod tests {
                 "{key} released after Shift did not click"
             );
         }
+    }
+
+    /// The focus target holding focus, if focus is outside any open menu or
+    /// popover: a trigger's own target also holds its open menu.
+    fn focused_outside_popups(view: &mut VisualTestContext) -> Option<String> {
+        let in_popup = view.update(|window, _| {
+            window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains("PopupMenu") || context.contains("Popover"))
+        });
+        focused_name(view).filter(|_| !in_popup)
+    }
+
+    /// The browsing scope.
+    fn scope(view: &mut VisualTestContext, gallery: &Entity<Gallery>) -> browse::Scope {
+        view.update(|_, cx| gallery.read(cx).query.scope.clone())
+    }
+
+    /// The centre of item `row` of a menu opened under a small `Button`
+    /// trigger at `trigger`, with `separators_above` separators before it.
+    /// Measured by hovering, with gpui-component 0.5.1: items are 28 px apart
+    /// from 24 px below the trigger, and a separator adds 8 px.
+    fn menu_row(
+        trigger: gpui::Bounds<gpui::Pixels>,
+        row: usize,
+        separators_above: usize,
+    ) -> gpui::Point<gpui::Pixels> {
+        use gpui::{point, px};
+        let y = 24. + 28. * row as f32 + 8. * separators_above as f32;
+        point(
+            trigger.origin.x + px(24.),
+            trigger.origin.y + trigger.size.height + px(y),
+        )
+    }
+
+    /// Moves the pointer to `at` and clicks there. Kit menu items take a
+    /// click only under a pointer that has moved onto them.
+    fn click_at(view: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+        view.simulate_mouse_move(at, None, gpui::Modifiers::default());
+        view.simulate_click(at, gpui::Modifiers::default());
+        view.run_until_parked();
+    }
+
+    /// Issue #32: a scope menu item chosen with Enter, or the menu closed
+    /// with Escape, returns focus to the trigger that held it when the menu
+    /// opened. That Enter's key-up clicks nothing. A choice by mouse, or a
+    /// close by mouse, returns focus to the grid.
+    #[gpui::test]
+    fn scope_menu_returns_focus_to_its_trigger_after_keys(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let trigger = "header/scope-menu";
+        let bounds = shift_tab_to(&mut view, &gallery, trigger);
+
+        view.simulate_click(bounds.center(), Modifiers::default());
+        assert_eq!(
+            focused_outside_popups(&mut view),
+            None,
+            "the menu did not open"
+        );
+        view.simulate_keystrokes("down down");
+        press(&mut view, "enter");
+        assert_eq!(scope(&mut view, &gallery), browse::Scope::Favourites);
+        assert_eq!(focused_outside_popups(&mut view).as_deref(), Some(trigger));
+        assert!(!took_apply(&mut view, &gallery), "Enter applied");
+        // The trigger's caption, hence its place, follows the scope.
+        let bounds = view
+            .update(|window, _| ui::focus_scroll::focused_target(window))
+            .unwrap()
+            .1;
+
+        view.simulate_click(bounds.center(), Modifiers::default());
+        press(&mut view, "escape");
+        assert_eq!(focused_outside_popups(&mut view).as_deref(), Some(trigger));
+
+        view.simulate_click(bounds.center(), Modifiers::default());
+        click_at(&mut view, menu_row(bounds, 0, 0));
+        assert_eq!(scope(&mut view, &gallery), browse::Scope::All);
+        assert!(
+            grid_focused(&mut view, &gallery),
+            "a mouse choice left focus off the grid"
+        );
+
+        // Closed by mouse without a choice, by a second click on the
+        // trigger, the menu also returns focus to the grid.
+        let bounds = shift_tab_to(&mut view, &gallery, trigger);
+        view.simulate_click(bounds.center(), Modifiers::default());
+        assert_eq!(
+            focused_outside_popups(&mut view),
+            None,
+            "the menu did not open"
+        );
+        click_at(&mut view, bounds.center());
+        assert_eq!(scope(&mut view, &gallery), browse::Scope::All);
+        assert!(
+            grid_focused(&mut view, &gallery),
+            "closing the menu by mouse left focus off the grid"
+        );
+    }
+
+    /// Issue #32: Escape closes the Filters popover back to its trigger;
+    /// closing it with the mouse, by clicking the trigger again, returns
+    /// focus to the grid.
+    #[gpui::test]
+    fn filters_popover_returns_focus_to_its_trigger_on_escape(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let trigger = "header/filters";
+        let bounds = shift_tab_to(&mut view, &gallery, trigger);
+
+        view.simulate_click(bounds.center(), Modifiers::default());
+        assert_eq!(
+            focused_outside_popups(&mut view),
+            None,
+            "Filters did not open"
+        );
+        press(&mut view, "escape");
+        assert_eq!(focused_outside_popups(&mut view).as_deref(), Some(trigger));
+
+        view.simulate_click(bounds.center(), Modifiers::default());
+        view.simulate_click(bounds.center(), Modifiers::default());
+        view.run_until_parked();
+        assert!(
+            grid_focused(&mut view, &gallery),
+            "closing Filters by mouse left focus off the grid"
+        );
+    }
+
+    /// Issue #32: a dialog chosen from the scope menu with Enter returns
+    /// focus to the menu's trigger when it closes; chosen by mouse, to the
+    /// grid.
+    #[gpui::test]
+    fn scope_menu_dialogs_return_focus_to_the_opener(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+        use gpui_component::WindowExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let open =
+            |view: &mut VisualTestContext| view.update(|window, cx| window.has_active_dialog(cx));
+        view.update(|_, cx| {
+            gallery.update(cx, |g, cx| {
+                g.set_scope(browse::Scope::Collection("Evening".into()), cx)
+            })
+        });
+        let trigger = "header/scope-menu";
+        let bounds = shift_tab_to(&mut view, &gallery, trigger);
+
+        // Up from no selection wraps to the last item: Delete, then Rename.
+        view.simulate_click(bounds.center(), Modifiers::default());
+        view.simulate_keystrokes("up up");
+        press(&mut view, "enter");
+        assert!(open(&mut view), "Enter did not open Rename collection");
+        press(&mut view, "escape");
+        assert!(!open(&mut view));
+        assert_eq!(focused_outside_popups(&mut view).as_deref(), Some(trigger));
+
+        // All, Favourites, | Evening, Morning, | New, Rename, Delete.
+        view.simulate_click(bounds.center(), Modifiers::default());
+        click_at(&mut view, menu_row(bounds, 6, 2));
+        assert!(open(&mut view), "the click did not open Delete collection");
+        press(&mut view, "escape");
+        assert!(!open(&mut view));
+        assert!(
+            grid_focused(&mut view, &gallery),
+            "a dialog chosen by mouse closed off the grid"
+        );
+    }
+
+    /// Issue #32: a dialog opened by Space on a button of the Gallery
+    /// settings popover closes back to the gear that opened the popover.
+    #[gpui::test]
+    fn settings_dialogs_opened_by_keys_close_back_to_the_gear(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+        use gpui_component::WindowExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let open =
+            |view: &mut VisualTestContext| view.update(|window, cx| window.has_active_dialog(cx));
+        let gear = "inspector/settings";
+        let bounds = shift_tab_to(&mut view, &gallery, gear);
+        view.simulate_click(bounds.center(), Modifiers::default());
+        assert_eq!(
+            focused_outside_popups(&mut view),
+            None,
+            "settings did not open"
+        );
+        // Tab through the popover to its first button that opens a dialog
+        // (Local projects… on Linux), pressing each on the way.
+        let opened = (0..12).any(|_| {
+            press(&mut view, "tab");
+            press(&mut view, "space");
+            open(&mut view)
+        });
+        assert!(opened, "no settings button opened a dialog");
+        press(&mut view, "escape");
+        assert!(!open(&mut view));
+        assert_eq!(focused_outside_popups(&mut view).as_deref(), Some(gear));
     }
 
     /// Issue #31: the New collection dialog, opened from the keyboard,

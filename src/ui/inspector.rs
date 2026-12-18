@@ -50,10 +50,10 @@ impl Gallery {
             .icon(IconName::PanelBottom)
             .dropdown_caret(true)
             .disabled(self.manual_change_busy())
-            .dropdown_menu_with_anchor(Corner::TopRight, move |mut menu, _, cx| {
+            .dropdown_menu_with_anchor(Corner::TopRight, move |mut menu, window, cx| {
                 if let Some(gallery) = gallery.upgrade() {
+                    menu = Gallery::focus_menu(&gallery, menu, window, cx);
                     let state = gallery.read(cx);
-                    menu = menu.action_context(state.focus.clone());
                     for output in &state.outputs {
                         let key = output.key();
                         let selected = state.output.as_ref() == Some(&key);
@@ -70,15 +70,12 @@ impl Gallery {
                                 output.width, output.height
                             ))
                             .checked(selected)
-                            .on_click(move |_, window, cx| {
-                                _ = gallery.update(cx, |this, cx| {
-                                    if this.outputs.contains(&snapshot) {
-                                        this.output = Some(key.clone());
-                                    }
-                                    this.focus.focus(window);
-                                    cx.notify();
-                                });
-                            }),
+                            .on_click(Gallery::menu_choice(&gallery, move |this, cx| {
+                                if this.outputs.contains(&snapshot) {
+                                    this.output = Some(key.clone());
+                                }
+                                cx.notify();
+                            })),
                         );
                     }
                     if !state.outputs.is_empty() {
@@ -94,13 +91,10 @@ impl Gallery {
                             PopupMenuItem::new(title)
                                 .checked(mode == state.display_mode())
                                 .disabled(mode.is_some() && state.outputs.len() < 2)
-                                .on_click(move |_, window, cx| {
-                                    _ = gallery.update(cx, |this, cx| {
-                                        this.display_mode_draft = Some(mode);
-                                        this.focus.focus(window);
-                                        cx.notify();
-                                    });
-                                }),
+                                .on_click(Gallery::menu_choice(&gallery, move |this, cx| {
+                                    this.display_mode_draft = Some(mode);
+                                    cx.notify();
+                                })),
                         );
                     }
                     if state.assignments.group.is_some() {
@@ -113,20 +107,16 @@ impl Gallery {
                                         .iter()
                                         .any(|out| state.assignments.get(out).is_some()),
                                 )
-                                .on_click(move |_, window, cx| {
-                                    _ = gallery.update(cx, |this, cx| {
-                                        this.focus.focus(window);
-                                        let snapshot = this.outputs.clone();
-                                        this.run_display_change(
-                                            move || {
-                                                crate::backend::Platform
-                                                    .restore_independent(&snapshot)
-                                            },
-                                            None,
-                                            cx,
-                                        );
-                                    });
-                                }),
+                                .on_click(Gallery::menu_choice(&gallery, move |this, cx| {
+                                    let snapshot = this.outputs.clone();
+                                    this.run_display_change(
+                                        move || {
+                                            crate::backend::Platform.restore_independent(&snapshot)
+                                        },
+                                        None,
+                                        cx,
+                                    );
+                                })),
                         );
                     }
                     let save = gallery.downgrade();
@@ -134,11 +124,8 @@ impl Gallery {
                         PopupMenuItem::new("Save display profile…")
                             .disabled(state.assignments.is_empty())
                             .on_click(move |_, window, cx| {
-                                let save = save.clone();
-                                window.defer(cx, move |window, cx| {
-                                    _ = save.update(cx, |this, cx| {
-                                        this.open_display_profile_dialog(window, cx);
-                                    });
+                                Gallery::open_from_menu(&save, window, cx, |this, window, cx| {
+                                    this.open_display_profile_dialog(window, cx);
                                 });
                             }),
                     );
@@ -149,12 +136,12 @@ impl Gallery {
                                 menu = menu.item(
                                     PopupMenuItem::new(format!("Restore profile “{name}”"))
                                         .disabled(state.outputs.is_empty())
-                                        .on_click(move |_, window, cx| {
-                                            _ = gallery.update(cx, |this, cx| {
-                                                this.focus.focus(window);
+                                        .on_click(Gallery::menu_choice(
+                                            &gallery,
+                                            move |this, cx| {
                                                 this.restore_display_profile(name.clone(), cx);
-                                            });
-                                        }),
+                                            },
+                                        )),
                                 );
                             }
                         }
@@ -171,12 +158,10 @@ impl Gallery {
 
     fn settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
-        let focus = self.focus.clone();
+        let toggled = view.clone();
         Popover::new("gallery-settings")
-            .on_open_change(move |open, window, _| {
-                if !open {
-                    focus.focus(window);
-                }
+            .on_open_change(move |open, window, cx| {
+                _ = toggled.update(cx, |this, _| this.popover_toggled(*open, window));
             })
             .anchor(Corner::TopRight)
             .trigger(
@@ -340,7 +325,6 @@ impl Gallery {
                                         _ = popover
                                             .update(cx, |state, cx| state.dismiss(window, cx));
                                         _ = playback_view.update(cx, |this, cx| {
-                                            this.focus.focus(window);
                                             this.open_playback_settings(window, cx);
                                         });
                                     }),
@@ -491,7 +475,11 @@ impl Gallery {
             .h(px(52.))
             .flex_shrink_0()
             .child(self.output_menu(cx))
-            .child(self.settings(cx));
+            .child(
+                div()
+                    .focus_target("inspector/settings")
+                    .child(self.settings(cx)),
+            );
         let Some(item) = self.selected_visible().map(|i| &self.items[i]) else {
             return pane.child(tools).child(
                 v_flex()
