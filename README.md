@@ -184,7 +184,7 @@ linux-wallpaperengine separately; a package providing that name is sufficient.
 
 Left/Right select the previous/next wallpaper, Up/Down the one in the row
 above/below; the selected tile is kept in view.
-With the grid focused, Tab cycles the target output and Enter applies; Shift+Tab moves to the controls. On a focused button or checkbox, Enter or Space activates it, Tab moves to the next control, and Escape returns to the grid. After a menu or popover opened with the mouse, Enter or Escape returns focus to where it was before it opened. Ctrl+F focuses search (Enter returns to the grid; Escape clears search, then returns to the grid), Ctrl+D toggles favourite on the selected wallpaper, Ctrl+R refreshes the library, and Ctrl+Q quits. The browsing bar, display menu, wallpaper tiles, inspector controls and Apply button provide the same actions by pointer.
+With the grid focused, Tab cycles the target output and Enter applies; Shift+Tab moves to the controls. On a focused button or checkbox, Enter or Space activates it, Tab moves to the next control, and Escape returns to the grid. On a focused menu or popover trigger, Enter or Space opens it, and Down opens a menu too; a menu opened this way has its first item selected. Choosing with Enter or closing with Escape returns focus to the trigger, or, after a menu or popover opened with the mouse, to where focus was before it opened. Ctrl+F focuses search (Enter returns to the grid; Escape clears search, then returns to the grid), Ctrl+D toggles favourite on the selected wallpaper, Ctrl+R refreshes the library, and Ctrl+Q quits. The browsing bar, display menu, wallpaper tiles, inspector controls and Apply button provide the same actions by pointer.
 
 Diagnostics:
 

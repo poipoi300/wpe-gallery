@@ -622,6 +622,48 @@ settings.
     key-up fails the first two. Ending the press whenever focus is lost, or
     never when focus is lost behind a dialog, fails the focus-loss test.
 
+### Opening menus and popovers from the keyboard (#33)
+
+Kit 0.5.1 opens popovers and dropdown menus only on a mouse press, so the
+header and inspector menus and popovers are controlled kit popovers that the
+gallery opens on a keyboard click of the trigger (`src/ui/popup.rs`).
+
+- GPUI tests, on the #29 fixture:
+  - Scope, sort and display menus, each reached with Shift+Tab: Enter, Space
+    or Down opens the menu with focus inside it, and a second Enter chooses
+    the first item (All wallpapers, Title, DP-1) and returns focus to the
+    trigger without applying or opening the menu again. Down on a trigger
+    leaves the grid selection alone, while Down on the grid, with twelve
+    wallpapers, moves it.
+  - Filters, Diagnostics and Gallery settings: Enter or Space opens the
+    popover with focus inside it, and Escape returns focus to the trigger.
+    Opened by Enter and closed by a click on the trigger, Filters sends focus
+    to the grid. Diagnostics and the sort menu, opened by a click, stay open
+    when the gallery draws again.
+  - Diagnostics, open when a refresh hides its trigger, comes back closed: a
+    click on the trigger opens it.
+  - Filters opened by Enter keeps focus through a window resize, which makes
+    the kit draw it from a new state, and Escape still closes it; so it does
+    after Tab moved focus onto a control inside it.
+  - Filters opened by a click, then a click on the scope trigger: the scope
+    menu's opener is the grid, not the closing popover's focus.
+  - Scope menu opened by a click, then a click on the Filters trigger:
+    Filters keeps focus and Escape closes it. Before, the menu closed by
+    mouse sent focus on to the grid, and Escape did nothing.
+- What makes each test fail:
+  - On main (d837ec2), every test above fails: the menus and popovers
+    don't open from the keyboard, the opener is the closing popover's
+    focus, and Filters opened as the menu closes doesn't keep focus (fixed
+    first, in its own commit).
+  - Each mutation was applied alone; every one fails at least one test:
+    no keyboard click open; no focus into a popover opened by keyboard; no
+    first item selected; no Down listener; the open state not recorded on
+    a mouse open; no opener set on a keyboard popover open; a menu kept
+    across opens; the opener recorded inside an open popup; the menu close
+    hook taking a new popover's focus; Diagnostics kept open while undrawn;
+    a new kit state not given the focus of the old one; and, from #31, the key-up of a moved Enter not dropped (the menu then
+    opens again).
+
 ## Issue #7 local projects
 
 - Offline Rust tests cover image and video drafts, all four folder import
