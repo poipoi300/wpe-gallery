@@ -145,8 +145,12 @@ impl Drop for ApplyPermit {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            // Closing the handle revokes the permit even if unlink fails.
-            drop(self.lock.take());
+            // Unlocking revokes the permit even if unlink fails. Closing alone
+            // is not enough: a child forked by another thread shares this
+            // descriptor's lock until it execs.
+            if let Some(lock) = self.lock.take() {
+                _ = lock.unlock();
+            }
             if let Some(name) = permit_name(&self.key.token) {
                 self.dir.remove(&name);
             }
@@ -1389,6 +1393,74 @@ mod tests {
         assert!(dir.read_bytes(REQUEST_FILE).unwrap().is_some());
         assert!(read_apply_request_in(&dir).is_none());
         assert_eq!(library::load_config(&path).unwrap(), before);
+    }
+
+    /// Issue #26: a child that another thread forked keeps a copy of every
+    /// descriptor until it execs, and with it any flock on them. Dropping a
+    /// permit must still free it at once.
+    #[test]
+    fn a_dropped_permit_is_free_while_a_child_is_starting() {
+        use std::os::{
+            fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+            unix::{fs::PermissionsExt as _, process::CommandExt as _},
+        };
+        let pipe = || {
+            let mut fds = [0; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+        };
+        let [forked_read, forked_write] = pipe();
+        let [go_read, go_write] = pipe();
+        // Lets the child exec even if an assertion below fails first.
+        struct Go(OwnedFd);
+        impl Drop for Go {
+            fn drop(&mut self) {
+                unsafe { libc::write(self.0.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
+            }
+        }
+        let go = Go(go_write);
+        let runtime = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let dir = runtime_store::RuntimeDir::open_in(runtime.path(), true)
+            .unwrap()
+            .unwrap();
+        let permit = ApplyPermit::test_at(runtime.path()).unwrap();
+        let marker = permit_name(&permit.key().token).unwrap();
+        // Opened before the drop unlinks the marker, so only the lock tells
+        // whether the permit is live.
+        let probe = dir.open_regular(&marker).unwrap().unwrap();
+        let (forked, go_raw) = (forked_write.as_raw_fd(), go_read.as_raw_fd());
+        let mut command = std::process::Command::new("/bin/true");
+        // SAFETY: the hook only calls async-signal-safe write and read.
+        unsafe {
+            command.pre_exec(move || {
+                let mut byte = 0u8;
+                libc::write(forked, (&raw const byte).cast(), 1);
+                libc::read(go_raw, (&raw mut byte).cast(), 1);
+                Ok(())
+            });
+        }
+        let starting = std::thread::spawn(move || {
+            let status = command.status();
+            // Ends the wait below if the fork itself failed.
+            drop(forked_write);
+            drop(go_read);
+            status
+        });
+        let mut byte = 0u8;
+        assert_eq!(
+            unsafe { libc::read(forked_read.as_raw_fd(), (&raw mut byte).cast(), 1) },
+            1,
+            "the child never started"
+        );
+        // The child now holds the permit's descriptor.
+        drop(permit);
+        let free = probe.try_lock_shared().is_ok();
+        drop(go);
+        assert!(starting.join().unwrap().unwrap().success());
+        assert!(free, "a starting child kept the dropped permit locked");
     }
 
     #[test]
