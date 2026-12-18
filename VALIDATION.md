@@ -446,6 +446,27 @@ settings.
   1280×800 the list now scrolls after Fullscreen apps, and at 820×560
   Pointer interaction sits at the fold, unlike the Issue #6 captures.
 
+### Inspector body (#25)
+
+- A GPUI test at 1080×480 gives the selected wallpaper a review, two
+  collections, four property rows with a saved override, audio processing and
+  a long description, so the inspector body is far taller than its 363-pixel
+  area. Shift+Tab and then Tab through it must reach the favourite, Wallpaper
+  playback, the Workshop links, each collection, New collection…, the
+  Properties heading, each property row, Reset all and Save properties, and
+  Review details, each whole in view. A click on a property row's label then
+  leaves the scroll position unchanged, and F6 shows the focused first row
+  again after a wheel scroll moved it away. Removing the follow step fails the
+  test at Review details, and letting the whole Properties section take focus
+  fails it too.
+- On private headless Sway at 1280×800 with synthetic items, one with four
+  properties, Shift+Tab from the grid moved through Apply, Review details,
+  each property control, the Properties heading, New collection…, Open in
+  Steam, Open Workshop page, Wallpaper playback… and the favourite. The body
+  scrolled down and back up so each focus ring stayed fully visible. F6 from
+  the grid then focused the first property row in view, Tab walked the rows,
+  and Escape returned to the grid.
+
 ## Issue #7 local projects
 
 - Offline Rust tests cover image and video drafts, all four folder import
