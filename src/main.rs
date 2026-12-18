@@ -4184,6 +4184,148 @@ mod tests {
         press_up(&mut view, "enter");
     }
 
+    /// Holds `key` through two repeats, then releases it. Wayland clients
+    /// mark their repeats held (`marked`); X11 doesn't ([`repeat`]).
+    fn hold(view: &mut VisualTestContext, key: &str, marked: bool) {
+        view.simulate_keystrokes(key);
+        for _ in 0..2 {
+            view.simulate_event(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+                is_held: marked,
+            });
+            view.run_until_parked();
+        }
+        press_up(view, key);
+    }
+
+    /// Issues #33 and #34: Enter held on the focused scope trigger opens the
+    /// menu, on its key-up, with All wallpapers selected and nothing chosen.
+    /// Held again, Enter chooses All wallpapers and returns focus to the
+    /// trigger; its repeats and key-up don't open the menu again or apply.
+    #[gpui::test]
+    fn held_enter_opens_a_menu_without_choosing(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let trigger = "header/scope-menu";
+        for marked in [false, true] {
+            view.update(|_, cx| {
+                gallery.update(cx, |g, cx| g.set_scope(browse::Scope::Favourites, cx))
+            });
+            view.run_until_parked();
+            shift_tab_to(&mut view, &gallery, trigger);
+            hold(&mut view, "enter", marked);
+            assert!(
+                focus_in(&mut view, "PopupMenu"),
+                "a held Enter did not open the menu"
+            );
+            assert_eq!(
+                scope(&mut view, &gallery),
+                browse::Scope::Favourites,
+                "a held Enter chose from the menu it opened"
+            );
+            hold(&mut view, "enter", marked);
+            assert_eq!(
+                scope(&mut view, &gallery),
+                browse::Scope::All,
+                "Enter did not choose the first item"
+            );
+            assert_eq!(
+                focused_outside_popups(&mut view).as_deref(),
+                Some(trigger),
+                "a held Enter that chose an item opened the menu again"
+            );
+            assert!(!took_apply(&mut view, &gallery), "a held Enter applied");
+        }
+    }
+
+    /// Issues #33 and #34: Space held on the focused Filters trigger opens the
+    /// popover with focus inside it and toggles no filter. Escape held there
+    /// closes it back to the trigger, and its repeats don't go on to the
+    /// grid.
+    #[gpui::test]
+    fn held_space_opens_a_popover_that_a_held_escape_closes(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut view, gallery) = inspector_fixture(cx, tmp.path());
+        let trigger = "header/filters";
+        let filtered = |view: &mut VisualTestContext| {
+            view.update(|_, cx| gallery.read(cx).query.has_active_filters())
+        };
+        for marked in [false, true] {
+            shift_tab_to(&mut view, &gallery, trigger);
+            hold(&mut view, "space", marked);
+            assert!(
+                focus_in(&mut view, "Popover"),
+                "a held Space did not open Filters"
+            );
+            assert!(!filtered(&mut view), "a held Space toggled a filter");
+            hold(&mut view, "escape", marked);
+            assert_eq!(
+                focused_outside_popups(&mut view).as_deref(),
+                Some(trigger),
+                "a held Escape left the Filters trigger"
+            );
+        }
+    }
+
+    /// Issues #33 and #34: Down held on a focused menu trigger opens the menu
+    /// on its first item. The repeats belong to the press that moved focus
+    /// into the menu, so they walk neither the menu nor the grid.
+    #[gpui::test]
+    fn held_down_opens_a_menu_on_its_first_item(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        // Rows of wallpapers, so Down on the grid would move the selection.
+        let more = (2..=12).map(|n| wallpaper(&format!("10{n:02}"))).collect();
+        let (mut view, gallery) = inspector_fixture_with(cx, tmp.path(), more);
+        let selected =
+            |view: &mut VisualTestContext| view.update(|_, cx| gallery.read(cx).selected);
+        let state = |view: &mut VisualTestContext| {
+            view.update(|_, cx| {
+                let g = gallery.read(cx);
+                (
+                    g.query.scope.clone(),
+                    g.prefs.sort_key,
+                    g.output.as_ref().map(|key| key.label().to_owned()),
+                )
+            })
+        };
+        for marked in [false, true] {
+            // Each trigger's first item differs from the state it shows.
+            view.update(|_, cx| {
+                gallery.update(cx, |g, cx| {
+                    g.set_scope(browse::Scope::Favourites, cx);
+                    g.set_sort_key(browse::SortKey::Size, cx);
+                    g.output = Some(g.outputs[1].key());
+                })
+            });
+            view.run_until_parked();
+            for trigger in ["header/scope-menu", "header/sort-menu", "inspector/display"] {
+                shift_tab_to(&mut view, &gallery, trigger);
+                hold(&mut view, "down", marked);
+                assert!(
+                    focus_in(&mut view, "PopupMenu"),
+                    "a held Down did not open {trigger}"
+                );
+                assert_eq!(selected(&mut view), 0, "a held Down moved the selection");
+                press(&mut view, "enter");
+                assert_eq!(
+                    focused_outside_popups(&mut view).as_deref(),
+                    Some(trigger),
+                    "choosing from {trigger} left its trigger"
+                );
+            }
+            let first_output = view.update(|_, cx| gallery.read(cx).outputs[0].key());
+            assert_eq!(
+                state(&mut view),
+                (
+                    browse::Scope::All,
+                    browse::SortKey::Title,
+                    Some(first_output.label().to_owned()),
+                ),
+                "a held Down walked a menu past its first item"
+            );
+        }
+    }
+
     #[gpui::test]
     fn inspector_explains_confirmed_renderer_gaps(cx: &mut TestAppContext) {
         use renderer::capabilities::RendererGaps;

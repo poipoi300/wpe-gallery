@@ -650,6 +650,14 @@ gallery opens on a keyboard click of the trigger (`src/ui/popup.rs`).
   - Scope menu opened by a click, then a click on the Filters trigger:
     Filters keeps focus and Escape closes it. Before, the menu closed by
     mouse sent focus on to the grid, and Escape did nothing.
+  - Keys held through two repeats, unmarked as on X11 and marked held as on
+    Wayland (#34): Enter on the scope trigger opens the menu on its key-up
+    with nothing chosen, and Enter held again chooses All wallpapers without
+    opening it again; Space on Filters opens it with no filter on, and
+    Escape held there closes it back to the trigger; Down on the scope,
+    sort and display triggers opens each menu on its first item and leaves
+    the grid selection alone. Without #34's stop, the Down and Escape tests
+    fail; without #31's dropped key-up, the Enter and Down tests do.
 - What makes each test fail:
   - On main (d837ec2), every test above fails: the menus and popovers
     don't open from the keyboard, the opener is the closing popover's
