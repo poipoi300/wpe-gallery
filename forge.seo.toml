@@ -1,0 +1,5 @@
+schema = 1
+repo = "poipoi300/wpe-gallery"
+description = "Wallpaper Engine GUI for Linux: browse, search and apply Steam Workshop wallpapers per display with linux-wallpaperengine. Native Rust app for Wayland and X11."
+topics = ["gpui", "linux", "linux-wallpaperengine", "niri", "rust", "steam-workshop", "wallpaper-engine", "wallpaper-manager", "wayland", "x11"]
+searches = ["wallpaper engine linux gui", "wallpaper engine linux", "wallpaper engine wayland"]
