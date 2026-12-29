@@ -62,3 +62,10 @@ libc = "0.2"
 version = "0.2.2"
 features = ["test-support"]
 
+[features]
+mobile = []
+
+[[bin]]
+name = "wpe-gallery-mobile"
+path = "src/bin/wpe-gallery-mobile/main.rs"
+required-features = ["mobile"]
