@@ -403,7 +403,7 @@ fn read_item(path: &Path, mobile: bool) -> Result<Wallpaper> {
         }
         unsupported = match kind.as_str() {
             "web" => Some("Web wallpapers can only be viewed on desktop.".into()),
-            "scene" | "image" | "video" if !file.is_empty() => None,
+            "scene" | "image" | "video" if !file.trim().is_empty() => None,
             _ => Some("This project needs a different renderer.".into()),
         };
     }

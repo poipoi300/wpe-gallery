@@ -169,9 +169,10 @@ impl Gallery {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.watch.is_none() {
-            self.watch = steam::Watch::start(self.root.clone(), cx).ok();
-        }
+        // Drop and restart the watcher so newly mounted Steam libraries or
+        // recovered inotify watches trigger an immediate fresh Workshop scan.
+        self.watch = None;
+        self.watch = steam::Watch::start(self.root.clone(), cx).ok();
         self.saved_notice = None;
         self.refresh(cx);
     }

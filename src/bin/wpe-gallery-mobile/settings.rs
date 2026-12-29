@@ -221,6 +221,7 @@ impl Favourites {
 
     pub fn toggle(root: &Path, project: &str) -> Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
+        fs::create_dir_all(root)?;
         let lock = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -333,17 +334,17 @@ mod tests {
     #[test]
     fn named_favourites_persist_and_a_corrupt_file_is_never_replaced() {
         let folder = tempfile::tempdir().unwrap();
-        let root = folder.path();
+        let root = folder.path().join("nested/phone");
         assert!(
-            Favourites::toggle(root, "example")
+            Favourites::toggle(&root, "example")
                 .unwrap()
                 .0
                 .contains("example")
         );
-        assert!(Favourites::read(root).unwrap().0.contains("example"));
-        assert!(Favourites::toggle(root, "example").unwrap().0.is_empty());
+        assert!(Favourites::read(&root).unwrap().0.contains("example"));
+        assert!(Favourites::toggle(&root, "example").unwrap().0.is_empty());
         fs::write(root.join("favourites.json"), "oops").unwrap();
-        assert!(Favourites::toggle(root, "test").is_err());
+        assert!(Favourites::toggle(&root, "test").is_err());
         assert_eq!(fs::read(root.join("favourites.json")).unwrap(), b"oops");
     }
 }

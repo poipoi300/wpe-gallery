@@ -191,6 +191,12 @@ mod tests {
         assert!(!root.exists());
         fs::write(
             &manifest,
+            r#"{"title":"Blank","type":"image","file":"   "}"#,
+        )
+        .unwrap();
+        assert!(scan(&root, &items).unwrap().items[0].unsupported.is_some());
+        fs::write(
+            &manifest,
             r#"{"title":"Edited","type":"image","file":"sun.png"}"#,
         )
         .unwrap();

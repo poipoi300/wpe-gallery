@@ -229,15 +229,27 @@ mod inotify {
                 if ready == 0 {
                     return PollOutcome::Timeout;
                 }
-                if fds[1].revents != 0 {
+                if fds[1].revents != 0
+                    || fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+                {
                     return PollOutcome::Stopped;
                 }
                 if fds[0].revents & libc::POLLIN != 0 {
                     let read = unsafe {
                         libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
                     };
-                    if read <= 0 {
-                        continue;
+                    if read < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) {
+                            continue;
+                        }
+                        return PollOutcome::Stopped;
+                    }
+                    if read == 0 {
+                        return PollOutcome::Stopped;
                     }
                     if self.matches(&buf[..read as usize]) {
                         return PollOutcome::Changed;
