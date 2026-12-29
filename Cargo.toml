@@ -40,9 +40,12 @@ version = "1"
 # GPUI 0.2.2's tar client uses xattr 0.2.3; current libc removed Linux ENOATTR.
 # blade-graphics 0.7.1 never recovered from VK_ERROR_OUT_OF_DATE_KHR, which
 # NVIDIA reports after the first frame on niri (README, "Vendored patches").
+# gpui 0.2.2 adds Wayland touch, touch-seat IME/activation, output transforms,
+# and deferred Blade atlas texture release (README, "Vendored patches").
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
 blade-graphics = { path = "vendor/blade-graphics" }
+gpui = { path = "vendor/gpui" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
@@ -58,3 +61,11 @@ libc = "0.2"
 [dev-dependencies.gpui]
 version = "0.2.2"
 features = ["test-support"]
+
+[features]
+mobile = []
+
+[[bin]]
+name = "wpe-gallery-mobile"
+path = "src/bin/wpe-gallery-mobile/main.rs"
+required-features = ["mobile"]

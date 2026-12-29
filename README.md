@@ -202,6 +202,41 @@ macOS/Windows backends, but those builds are not yet validated. Apply is a trait
 with a Linux implementation; other platforms report that Apply is unsupported.
 Output enumeration and Apply support Wayland and X11 sessions; macOS and Windows are not implemented yet.
 
+## Touch gallery
+
+`wpe-gallery-mobile` is an optional single-window, touch-first Wayland binary in this repository. It shares library metadata parsing, Steam Workshop download records (`workshop_state`), property definitions, browsing, and tree safety checks with the desktop binary while keeping its own assignment state under `$XDG_DATA_HOME/wpe-gallery/phone`.
+
+```sh
+cargo build --release --locked --features mobile --bin wpe-gallery-mobile
+./target/release/wpe-gallery-mobile
+```
+
+A plain `cargo build --release --locked` still builds only the desktop `wpe-gallery` binary and requires no mobile helper packages.
+
+What the touch binary provides:
+
+- **Touch browsing and search:** single-finger scroll with momentum, touch-friendly controls, favourites, filtering, and Wayland `text-input-v3` virtual keyboard activation when search is focused.
+- **Display-driven geometry:** preview framing, pan/pinch crop bounds, motion preview dimensions, and applied output sizes come from the active display and scale factor rather than fixed dimensions.
+- **Independent Home and Lock choices:** browse, preview still or opt-in motion frames, edit scene properties, crop for portrait or landscape screens, and assign to Home, Lock, or Both.
+- **Built-in Steam Workshop watching:** reads completed Workshop items in place from Steam's `steamapps/workshop/content/431960` using `appworkshop_431960.acf` (verifying installed manifest, byte size, and regular-file tree safety) and watches Workshop index, content, `downloads`/`downloading`, and local project directories with Linux `inotify` without idle polling. Incomplete or staged downloads stay hidden until complete; unsupported desktop-only items (such as web wallpapers) appear as unsupported without being executed; removals and same-ID edits refresh live.
+
+### Optional mobile helpers
+
+`wpe-gallery-mobile` delegates wallpaper rendering, session assignment, and optional PC sync to two external commands on `PATH`:
+
+- **`nx-wall`** (renderer and wallpaper controller):
+  - `nx-wall preview --uncropped` — reads selection JSON on stdin (`project`, `fps`, `x`, `y`, `zoom`, `properties`) and writes an uncropped PNG preview to stdout.
+  - `nx-wall motion --size WIDTHxHEIGHT` — reads one line of selection JSON on stdin, then renders one opaque top-down BGRA frame per `R` byte written to stdin.
+  - `nx-wall set home|lock|both` — reads selection JSON plus `width` and `height` on stdin and applies it. Exit codes: `0` complete, `3` saved (Plasma wallpaper plugin still needs to be selected), `4` saved (lock screen image still needs to be configured), `5` both actions still needed; any other non-zero exit reports an apply failure.
+  - When `nx-wall` is absent, browsing, search, and favourites remain usable; opening a preview shows `Install nx-wall to preview and set wallpapers.` and applying shows `Install nx-wall to set wallpapers.`.
+- **`nx-wall-sync`** (optional Steam launcher and paired-PC transfer helper):
+  - Invoked with subcommands `status`, `configure`, `open-steam`, `pair`, `trust`, `forget`, `refresh`, `select`, `sync`, `pause`, `resume`, and `remove` using JSON on stdin/stdout.
+  - When `nx-wall-sync` is absent, built-in Steam Workshop watching still works and the Sync screen shows `Install nx-wall-sync to connect Steam or a PC.`.
+
+### Untested on physical mobile hardware
+
+Touch gestures, virtual keyboard input, dynamic display/scale changes, partial-apply status banners, motion preview, and live Steam Workshop updates have been verified in isolated headless Wayland sessions with software Vulkan (including Khronos validation). On-device GPU frame times, hardware Vulkan presentation, and real touchscreen ergonomics have not yet been tested on physical mobile hardware.
+
 ## Linux renderer integration
 
 The app expects a user unit named `linux-wallpaperengine.service`.
@@ -559,6 +594,29 @@ the window kept showing `Verifying…` while layout and hit-testing had moved on
 The patched surface rebuilds its swapchain with its last configuration and
 acquires again. The crate-level lint allow only silences upstream warnings that
 Cargo no longer caps for a path dependency.
+
+The vendored gpui 0.2.2 (Apache-2.0, `vendor/gpui/LICENSE-APACHE`; `examples/`
+omitted to keep the repository small) carries six small fixes needed for Wayland
+touch and safe Vulkan texture teardown, all of which are upstream candidates:
+
+- Wayland `wl_touch` contact tracking, single-tap click synthesis, and gesture
+  cancellation (`src/interactive.rs`, `src/window.rs`,
+  `src/platform/linux/wayland/client.rs`).
+- Wayland `zwp_text_input_v3` IME activation gated on active text input
+  handlers, including touch-only seats without a hardware keyboard
+  (`src/platform/linux/wayland/client.rs`,
+  `src/platform/linux/wayland/window.rs`).
+- Wayland `wl_output` rotation transform handling, `Mode::Current` filtering,
+  and incremental output updates (`src/platform/linux/wayland/client.rs`).
+- `xdg_toplevel::State::Activated` focus synchronization for touch-only seats
+  (`src/platform/linux/wayland/window.rs`).
+- Deferred Blade atlas texture and view destruction until after the GPU frame
+  fence completes (`src/platform/blade/blade_atlas.rs`,
+  `src/platform/blade/blade_renderer.rs`).
+- Float literal disambiguation in `src/taffy.rs` for newer Rust toolchains.
+
+Gallery-specific gesture mapping and touch widgets stay in
+`src/bin/wpe-gallery-mobile/`.
 
 Feature comparison references:
 [Windows browser and playlist changes](https://store.steampowered.com/news/posts/?appgroupname=Wallpaper+Engine&appids=431960&enddate=1623502818&feed=steam_community_announcements),

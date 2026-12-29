@@ -91,6 +91,28 @@ pub fn libraries() -> Vec<PathBuf> {
     }
     unique.into_values().collect()
 }
+
+/// Steam `steamapps` directories to inspect for Workshop items.
+/// `NX_WALL_STEAMAPPS` overrides discovery (primarily for isolated tests).
+pub fn steamapps_roots() -> Vec<PathBuf> {
+    if let Some(override_dir) = std::env::var_os("NX_WALL_STEAMAPPS").filter(|s| !s.is_empty()) {
+        return vec![PathBuf::from(override_dir)];
+    }
+    let mut all: Vec<PathBuf> = libraries()
+        .into_iter()
+        .map(|root| root.join("steamapps"))
+        .collect();
+    if let Some(dirs) = directories::BaseDirs::new() {
+        all.push(dirs.home_dir().join(".steam/root/steamapps"));
+    }
+    let mut unique = BTreeMap::new();
+    for apps in all {
+        if let Ok(path) = apps.canonicalize() {
+            unique.insert(path.clone(), path);
+        }
+    }
+    unique.into_values().collect()
+}
 // Steam's quoted VDF tokens: braces and // comments are structural, escapes are retained.
 pub fn vdf_paths(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
@@ -238,6 +260,10 @@ pub fn scan_roots_with_cancel(
 }
 const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) fn read_project_json(path: &Path) -> Result<serde_json::Value> {
+    read_manifest(path, MAX_PROJECT_BYTES)
+}
+
+fn read_manifest(path: &Path, limit: u64) -> Result<serde_json::Value> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -253,14 +279,12 @@ pub(crate) fn read_project_json(path: &Path) -> Result<serde_json::Value> {
         "project.json must be a regular file"
     );
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(
-        &mut std::io::Read::take(file, MAX_PROJECT_BYTES + 1),
-        &mut bytes,
-    )
-    .context("Read project.json")?;
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut bytes)
+        .context("Read project.json")?;
     anyhow::ensure!(
-        bytes.len() as u64 <= MAX_PROJECT_BYTES,
-        "project.json exceeds 4 MiB"
+        bytes.len() as u64 <= limit,
+        "project.json exceeds {} MiB",
+        limit / 1024 / 1024
     );
     serde_json::from_slice(&bytes).context("Parse project.json")
 }
@@ -320,6 +344,16 @@ fn canonical_content_rating(raw: Option<&str>) -> Option<String> {
 }
 
 fn read(path: &Path) -> Result<Wallpaper> {
+    read_item(path, false)
+}
+
+/// A transferred local project can have a name instead of a Workshop ID.
+/// The renderer makes the final decision about supported projects.
+pub fn read_mobile_project(path: &Path) -> Result<Wallpaper> {
+    read_item(path, true)
+}
+
+fn read_item(path: &Path, mobile: bool) -> Result<Wallpaper> {
     let root_meta = fs::symlink_metadata(path)?;
     anyhow::ensure!(
         !root_meta.file_type().is_symlink() && root_meta.is_dir(),
@@ -331,12 +365,23 @@ fn read(path: &Path) -> Result<Wallpaper> {
         .to_string_lossy()
         .to_string();
     anyhow::ensure!(
-        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
+        !id.is_empty()
+            && if mobile {
+                path.file_name().and_then(|s| s.to_str()).is_some()
+                    && !id.contains(['/', '\\'])
+                    && !id.chars().any(char::is_control)
+            } else {
+                id.bytes().all(|b| b.is_ascii_digit())
+            },
         "invalid workshop ID"
     );
-    let v = read_project_json(path)?;
-    let unsupported = unsupported_reason(&v);
-    let kind: String = v["type"]
+    let v = if mobile {
+        read_manifest(path, 8 * 1024 * 1024)?
+    } else {
+        read_project_json(path)?
+    };
+    let mut unsupported = unsupported_reason(&v);
+    let mut kind: String = v["type"]
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or(
@@ -347,10 +392,29 @@ fn read(path: &Path) -> Result<Wallpaper> {
             },
         )
         .into();
+    if mobile {
+        let file = v["file"].as_str().unwrap_or_default();
+        kind.make_ascii_lowercase();
+        if kind == "unknown" && file.to_ascii_lowercase().ends_with(".json") {
+            kind = "scene".into();
+        }
+        if kind == "static" {
+            kind = "image".into();
+        }
+        unsupported = match kind.as_str() {
+            "web" => Some("Web wallpapers can only be viewed on desktop.".into()),
+            "scene" | "image" | "video" if !file.trim().is_empty() => None,
+            _ => Some("This project needs a different renderer.".into()),
+        };
+    }
     // Previews are only read from regular files inside the item directory,
     // whether named by project.json or found by the conventional names.
     let root = path.canonicalize()?;
     let contained = |name: &str| {
+        if mobile {
+            media::open_contained_file(&root, name).ok()?;
+            return Some(path.join(name.replace('\\', "/")));
+        }
         let p = path.join(name).canonicalize().ok()?;
         (p.starts_with(&root) && p.is_file()).then_some(p)
     };
@@ -358,6 +422,11 @@ fn read(path: &Path) -> Result<Wallpaper> {
         ["preview.gif", "preview.jpg", "preview.png"]
             .into_iter()
             .find_map(contained)
+    });
+    let preview = preview.or_else(|| {
+        (mobile && kind == "image")
+            .then(|| v["file"].as_str().and_then(contained))
+            .flatten()
     });
     let title: String = v["title"].as_str().unwrap_or(&id).into();
     let description: String = v["description"].as_str().unwrap_or("").into();
@@ -378,8 +447,30 @@ fn read(path: &Path) -> Result<Wallpaper> {
     let media::Probe {
         resolution,
         pointer,
-    } = media::probe(path, &kind, v["file"].as_str());
-    let stats = media::tree_stats(path);
+    } = if mobile {
+        // The preview command supplies the actual, uncropped dimensions
+        // when the wallpaper is opened. Do not open every scene archive.
+        media::Probe {
+            resolution: media::Resolution::Unknown,
+            pointer: media::Pointer::default(),
+        }
+    } else {
+        media::probe(path, &kind, v["file"].as_str())
+    };
+    // A transferred tree can include gigabytes of textures on NFS. The
+    // mobile browser only needs the project's own timestamp for "Recent".
+    let stats = if mobile {
+        media::TreeStats {
+            updated: root_meta.modified().ok().and_then(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|v| v.as_secs() as i64)
+            }),
+            ..Default::default()
+        }
+    } else {
+        media::tree_stats(path)
+    };
     let meta = SearchMeta::build(
         &title,
         &description,
