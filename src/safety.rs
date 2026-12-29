@@ -245,6 +245,53 @@ pub(crate) struct Entry {
 pub fn content_hash(root: &Path) -> Result<String> {
     Ok(hash_tree(root, snapshot(root)?, |_| {})?.0)
 }
+
+/// Sum regular-file bytes under `root`, rejecting symlinks, special files,
+/// hardlinked files (on Unix), excessive depth and oversized trees. Calls
+/// `observe_dir` on `root` and each visited subdirectory.
+pub fn regular_tree_size(
+    root: &Path,
+    max_entries: usize,
+    max_depth: usize,
+    mut observe_dir: impl FnMut(&Path),
+) -> Option<u64> {
+    let root_meta = fingerprint(&fs::symlink_metadata(root).ok()?).ok()?;
+    if !root_meta.directory {
+        return None;
+    }
+    observe_dir(root);
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut entries = 0usize;
+    let mut total = 0u64;
+    while let Some((dir, depth)) = stack.pop() {
+        for entry in fs::read_dir(&dir).ok()? {
+            entries += 1;
+            if entries > max_entries {
+                return None;
+            }
+            let path = entry.ok()?.path();
+            let raw = fs::symlink_metadata(&path).ok()?;
+            let meta = fingerprint(&raw).ok()?;
+            if meta.directory {
+                if depth >= max_depth {
+                    return None;
+                }
+                observe_dir(&path);
+                stack.push((path, depth + 1));
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if raw.nlink() != 1 {
+                        return None;
+                    }
+                }
+                total = total.checked_add(meta.size)?;
+            }
+        }
+    }
+    Some(total)
+}
 /// The lstat view of an item tree: the root plus every entry, sorted by name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Snapshot {
@@ -420,6 +467,31 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("/etc/passwd", d.path().join("linked")).unwrap();
         assert!(content_hash(d.path()).is_err());
+    }
+    #[test]
+    fn regular_tree_size_sums_files_and_rejects_links_and_limits() {
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("nested");
+        fs::create_dir(&sub).unwrap();
+        fs::write(d.path().join("a.bin"), b"hello").unwrap();
+        fs::write(sub.join("b.bin"), b"world!").unwrap();
+        let mut dirs = Vec::new();
+        assert_eq!(
+            regular_tree_size(d.path(), 16, 4, |p| dirs.push(p.to_path_buf())),
+            Some(11)
+        );
+        assert!(dirs.contains(&d.path().to_path_buf()));
+        assert!(dirs.contains(&sub));
+        assert_eq!(regular_tree_size(d.path(), 2, 4, |_| {}), None);
+        assert_eq!(regular_tree_size(d.path(), 16, 0, |_| {}), None);
+        #[cfg(unix)]
+        {
+            fs::hard_link(d.path().join("a.bin"), d.path().join("hard")).unwrap();
+            assert_eq!(regular_tree_size(d.path(), 16, 4, |_| {}), None);
+            fs::remove_file(d.path().join("hard")).unwrap();
+            std::os::unix::fs::symlink(d.path().join("a.bin"), d.path().join("sym")).unwrap();
+            assert_eq!(regular_tree_size(d.path(), 16, 4, |_| {}), None);
+        }
     }
     #[test]
     fn atomic_replacement_during_verification_fails_closed() {

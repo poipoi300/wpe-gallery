@@ -15,6 +15,10 @@ pub struct ItemRecord {
     /// When the installed version was published on the Workshop, in Unix
     /// seconds.
     pub installed_updated: Option<i64>,
+    /// Expected total byte size on disk from `WorkshopItemsInstalled`.
+    pub installed_size: Option<u64>,
+    /// Installed Workshop manifest ID from `WorkshopItemsInstalled`.
+    pub installed_manifest: Option<u64>,
     /// Steam knows of a newer version than the installed one.
     pub update_waiting: bool,
 }
@@ -36,9 +40,14 @@ const MAX_ITEMS: usize = 200_000;
 const MAX_TIME: u64 = 32_503_680_000;
 const APP_ID: &str = "431960";
 
+/// Reads `steamapps`'s record. `None` when it is missing or unusable.
+pub fn read_steamapps(steamapps: &Path) -> Option<HashMap<u64, ItemRecord>> {
+    read_file(&steamapps.join("workshop/appworkshop_431960.acf")).ok()
+}
+
 /// Reads `root`'s record. `None` when it is missing or unusable.
 pub fn read(root: &Path) -> Option<HashMap<u64, ItemRecord>> {
-    read_file(&root.join("steamapps/workshop/appworkshop_431960.acf")).ok()
+    read_steamapps(&root.join("steamapps"))
 }
 
 fn read_file(path: &Path) -> Result<HashMap<u64, ItemRecord>, ManifestError> {
@@ -159,6 +168,7 @@ struct Item {
     installed: bool,
     conflict: bool,
     updated: Field<i64>,
+    size: Field<u64>,
     manifest: Field<u64>,
     latest_updated: Field<i64>,
     latest_manifest: Field<u64>,
@@ -248,6 +258,9 @@ fn parse(bytes: &[u8]) -> Result<HashMap<u64, ItemRecord>, ManifestError> {
                             (Section::Installed, "timeupdated") => {
                                 item.updated.set(time(&value), conflict)
                             }
+                            (Section::Installed, "size") => {
+                                item.size.set(nonzero(&value), conflict)
+                            }
                             (Section::Installed, "manifest") => {
                                 item.manifest.set(nonzero(&value), conflict)
                             }
@@ -278,6 +291,8 @@ fn parse(bytes: &[u8]) -> Result<HashMap<u64, ItemRecord>, ManifestError> {
         .filter(|(_, item)| item.installed && !item.conflict)
         .map(|(id, item)| {
             let updated = item.updated.get();
+            let size = item.size.get();
+            let manifest = item.manifest.get();
             let times = item
                 .latest_updated
                 .get()
@@ -287,7 +302,7 @@ fn parse(bytes: &[u8]) -> Result<HashMap<u64, ItemRecord>, ManifestError> {
             // a new time alone can be an edit that changed no files. They
             // have no order, so details older than the installed copy are
             // stale rather than an update.
-            let update_waiting = match item.latest_manifest.get().zip(item.manifest.get()) {
+            let update_waiting = match item.latest_manifest.get().zip(manifest) {
                 Some((latest, installed)) => latest != installed && times != Some(Ordering::Less),
                 None => times == Some(Ordering::Greater),
             };
@@ -295,6 +310,8 @@ fn parse(bytes: &[u8]) -> Result<HashMap<u64, ItemRecord>, ManifestError> {
                 id,
                 ItemRecord {
                     installed_updated: updated,
+                    installed_size: size,
+                    installed_manifest: manifest,
                     update_waiting,
                 },
             )
@@ -354,6 +371,8 @@ mod tests {
             items[&1001],
             ItemRecord {
                 installed_updated: Some(1_700_000_000),
+                installed_size: Some(100),
+                installed_manifest: Some(111),
                 update_waiting: false
             }
         );
@@ -361,6 +380,8 @@ mod tests {
             items[&1002],
             ItemRecord {
                 installed_updated: Some(1_700_000_100),
+                installed_size: Some(100),
+                installed_manifest: Some(222),
                 update_waiting: true
             }
         );
@@ -422,6 +443,8 @@ mod tests {
             parse(text.as_bytes()).unwrap()[&5],
             ItemRecord {
                 installed_updated: Some(1_700_000_000),
+                installed_size: Some(100),
+                installed_manifest: Some(1),
                 update_waiting: false
             }
         );
@@ -431,9 +454,18 @@ mod tests {
         // Neither section.
         let text = "\"AppWorkshop\" { \"appid\" \"431960\" }";
         assert!(parse(text.as_bytes()).unwrap().is_empty());
-        // An installed item without a time.
+        // An installed item without a time or manifest keeps its size.
         let text = manifest("\t\t\"8\" { \"size\" \"1\" }\n", "");
-        assert_eq!(parse(text.as_bytes()).unwrap()[&8], ItemRecord::default());
+        assert_eq!(
+            parse(text.as_bytes()).unwrap()[&8],
+            ItemRecord {
+                installed_size: Some(1),
+                ..ItemRecord::default()
+            }
+        );
+        // Zero size is treated as unknown.
+        let text = manifest("\t\t\"9\" { \"size\" \"0\" }\n", "");
+        assert_eq!(parse(text.as_bytes()).unwrap()[&9], ItemRecord::default());
     }
 
     #[test]
@@ -521,6 +553,8 @@ mod tests {
             items[&26],
             ItemRecord {
                 installed_updated: Some(32_503_680_000),
+                installed_size: Some(100),
+                installed_manifest: None,
                 update_waiting: false
             }
         );
